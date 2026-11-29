@@ -236,7 +236,10 @@ class ChainProvider:
         if now - self._tower_checked < TOWER_RECHECK_SECONDS:
             return self._tower_ok
         self._tower_checked = now
-        self._tower_ok, error = self.tower.reachable()
+        try:
+            self._tower_ok, error = self.tower.reachable()
+        except Exception as exc:  # noqa: BLE001
+            self._tower_ok, error = False, repr(exc)
         if not self._tower_ok:
             self.last_fallback = f"tower: {error}"
             logger.debug("машина-помощник недоступна: %s", error)
@@ -250,9 +253,13 @@ class ChainProvider:
     def _call(self, tier: str, fn: Callable[..., Any], *args: Any) -> Any:
         try:
             result = fn(*args)
-        except ProviderError as exc:
-            self._note(tier, exc)
-            raise
+        except Exception as exc:
+            if isinstance(exc, ProviderError):
+                self._note(tier, exc)
+                raise
+            error = ProviderError(f"{tier}: {exc!r}")
+            self._note(tier, error)
+            raise error from exc
         self.by_tier[tier] += 1
         return result
 
@@ -294,25 +301,30 @@ class ChainProvider:
                     sparse = self._call(
                         "local", self.local.hybrid_sparse, texts, batch_size, bulk
                     )
-                except ProviderError as exc:
-                    # BM25 обязателен: плотный вектор без sparse не отдаём.
-                    raise ProviderError(
-                        f"BM25 недоступен: {exc}", code="sparse_unavailable"
-                    ) from None
-                if len(dense) != len(sparse):
-                    raise ProviderError(
-                        "разное число dense и sparse векторов",
-                        code="sparse_unavailable",
+                except ProviderError:
+                    # sparse не получился — пробуем локальный полный гибрид.
+                    pass
+                else:
+                    if len(dense) == len(sparse):
+                        return [
+                            {
+                                "dense": vector,
+                                "sparse_indices": ids,
+                                "sparse_values": values,
+                            }
+                            for vector, (ids, values) in zip(dense, sparse)
+                        ]
+                    self._note(
+                        "local",
+                        ProviderError("разное число dense и sparse векторов"),
                     )
-                return [
-                    {
-                        "dense": vector,
-                        "sparse_indices": ids,
-                        "sparse_values": values,
-                    }
-                    for vector, (ids, values) in zip(dense, sparse)
-                ]
-        return self._call("local", self.local.hybrid, texts, batch_size, bulk)
+        try:
+            return self._call("local", self.local.hybrid, texts, batch_size, bulk)
+        except ProviderError as exc:
+            # BM25 обязателен: плотный вектор без sparse не отдаём.
+            raise ProviderError(
+                f"BM25 недоступен: {exc}", code="sparse_unavailable"
+            ) from None
 
     def rerank(
         self, groups: list[tuple[str, list[tuple[Any, str]]]]

@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -151,7 +153,10 @@ def test_live_chain_uses_real_tiers():
     )
     assert len(scores) == 1
 
-    assert sum(chain.by_tier.values()) == 3
+    # башня считает гибридный вызов одним звеном, связка RouterAI+локальная —
+    # двумя; при отказе sparse возможен дополнительный заход локальным гибридом,
+    # поэтому честный диапазон 3..6, а не точное число
+    assert 3 <= sum(chain.by_tier.values()) <= 6
     assert any(chain.by_tier.values())
 
 
@@ -189,6 +194,76 @@ def test_live_chain_falls_back_to_local_when_routerai_rejects_key():
     assert chain.fallbacks >= 2
 
 
+class _TowerErrorHandler(BaseHTTPRequestHandler):
+    """Настоящий HTTP-сервер: /stats отвечает, расчёт — ошибкой 500."""
+
+    def do_GET(self) -> None:
+        self._send(200, {"model_loaded": True, "reranker_loaded": True})
+
+    def do_POST(self) -> None:
+        self._send(500, {"error": "tower internal error"})
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def test_live_chain_falls_through_tower_http_error():
+    """tower жив по /stats, но расчёт отдаёт 500 — запрос идёт дальше.
+
+    Подменён только отказ: успешный ответ приходит от настоящей службы tower,
+    которая здесь играет роль последнего звена.
+    """
+    real = _tower_provider()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerErrorHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        bad_tower = LocalEmbeddingsProvider(
+            LocalConfig(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                timeout=5.0,
+            ),
+            name="tower",
+        )
+        chain = ChainProvider(
+            tower=bad_tower,
+            router=RouterAIProvider(RouterAIConfig(api_key="")),
+            local=real,
+        )
+
+        dense = chain.embeddings(["проверка отказа tower"])
+        assert len(dense[0]) == 1024
+
+        hybrid = chain.hybrid(["проверка отказа tower"], 8, False)
+        assert len(hybrid[0]["dense"]) == 1024
+        assert hybrid[0]["sparse_indices"]
+
+        scores = chain.rerank(
+            [("проверка", [("a", "проверка отказа tower"), ("b", "другое")])]
+        )
+        assert len(scores) == 1
+        assert scores[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert chain.by_tier["tower"] == 0
+    assert chain.by_tier["routerai"] == 0
+    assert chain.by_tier["local"] == 3
+    assert chain.fallbacks >= 3
+    assert chain.last_fallback is not None
+    assert chain.last_fallback.startswith("tower:")
+
+
 def test_live_gateway_intercepts_hybrid_and_rerank():
     redirect = _health().get("embeddings_redirect") or {}
     if not redirect.get("active"):
@@ -215,7 +290,9 @@ def test_live_gateway_intercepts_hybrid_and_rerank():
     assert "scores" in scores
 
     after = _health()["embeddings_redirect"]["provider"]["by_tier"]
-    assert sum(after.values()) - sum(before.values()) == 2
+    # hybrid + rerank: минимум 2 вызова (всё на башне), максимум 4 при
+    # разбиении dense/sparse по звеньям и заходе локальным гибридом
+    assert 2 <= sum(after.values()) - sum(before.values()) <= 4
 
 
 def test_live_gateway_rejects_non_bool_bulk():

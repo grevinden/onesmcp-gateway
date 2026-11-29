@@ -901,7 +901,7 @@ wheels = [
 
 [[package]]
 name = "onesmcp-gateway"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },

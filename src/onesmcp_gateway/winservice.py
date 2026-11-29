@@ -198,7 +198,13 @@ if sys.platform == "win32":
             # STOPPED сообщает SCM сам ServiceFramework после возврата из SvcDoRun.
 
         def SvcStop(self) -> None:
-            self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+            try:
+                self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+            except Exception as exc:  # noqa: BLE001
+                # SCM уже отцепил сессию службы (ошибка 6 после сбоя запуска или
+                # переустановки): остановить это не мешает, а traceback в журнале
+                # только маскирует настоящие проблемы.
+                report(f"STOPPED не сообщён в SCM: {exc!r}", logging.WARNING)
             report("остановка службы one-s-mcp-gateway", logging.INFO)
             self.stop_event.set()
             child = self.child
