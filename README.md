@@ -4,7 +4,7 @@
 Публикует один MCP-сервер на все интерфейсы Windows-машины и проксирует вызовы
 к службам, которые слушают только `127.0.0.1`.
 
-В версии 0.3.0 гейтвей:
+В версии 0.3.1 гейтвей:
 
 - направляет тяжёлый расчёт эмбеддингов и реранка через OpenAI-совместимый API
   [RouterAI](https://routerai.ru) — без патча бинарников one-s-mcp и без занятия
@@ -80,7 +80,7 @@ uv sync
 Или через `uvx` после публикации релиза:
 
 ```powershell
-uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.3.0 `
+uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.3.1 `
     onesmcp-gateway --host 0.0.0.0 --port 60180
 ```
 

@@ -444,7 +444,9 @@ class EmbeddingsRedirect:
                 self._proxy = proxy
                 self._port = port
                 self.error = None
-                logger.info("эмбеддинги: 127.0.0.1:%d -> RouterAI", port)
+                logger.info(
+                    "эмбеддинги: 127.0.0.1:%d -> %s", port, self.provider.name
+                )
 
     def status(self) -> dict[str, object]:
         proxy = self._proxy
