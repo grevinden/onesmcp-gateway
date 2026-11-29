@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+- Выбор провайдера заменён фиксированной цепочкой по цене: tower → RouterAI →
+  локальная служба. Доступность проверяется в каждом запросе, а не при старте;
+  `/health` показывает `order`, `by_tier`, `fallbacks` и `selection_reason`.
+- `POST /encode_hybrid`: tower считает dense и sparse одним вызовом; если его
+  нет — dense от RouterAI, sparse от локальной службы; если нет и её — ошибка
+  `sparse_unavailable`, без молчаливой потери BM25. `POST /encode` и
+  `/rerank` идут по той же цепочке.
+- Убраны `ONESMCP_EMBEDDINGS_PROVIDER`, `--embeddings-provider` и
+  `ONESMCP_SPARSE_MODE`: режимы больше не переключаются, источник выбирает
+  только цепочка.
+- Тесты больше не подменяют звенья фейковыми ответами: добавлены живые проверки
+  tower, RouterAI, локальной службы, перехвата гейтвея и MCP (маркер `live`);
+  валидация запросов проверяется сторожем `NoCallProvider`. Число тестов: 23
+  (живой MCP-тест требует `ROUTERAI_MCP_TOKEN`).
+- В README и справочнике описано, что такое tower: служба `onesmcp-embeddings`
+  на Linux с GPU, её роуты, установка, проверка и ограничения.
+
 ## 0.4.0
 
 - Gateway можно установить как Windows-службу `onesmcp-gateway` с автозапуском. Служба

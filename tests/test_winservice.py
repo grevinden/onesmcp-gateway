@@ -17,7 +17,6 @@ def test_service_config_roundtrip(tmp_path, monkeypatch):
         "host": "0.0.0.0",
         "port": 60180,
         "log_level": "INFO",
-        "embeddings_provider": "routerai",
         "embeddings_target": "",
         "redirect_poll": 1.0,
     }
@@ -47,7 +46,6 @@ def test_child_command_has_event_log_and_explicit_state_db():
             "state_db": r"C:\Temp\state.db",
             "host": "127.0.0.1",
             "port": 60181,
-            "embeddings_provider": "local",
             "embeddings_target": "http://127.0.0.1:60174",
             "redirect_poll": 2.5,
         }
@@ -58,5 +56,6 @@ def test_child_command_has_event_log_and_explicit_state_db():
     assert "--event-log" in command
     assert command[command.index("--state-db") + 1] == r"C:\Temp\state.db"
     assert command[command.index("--port") + 1] == "60181"
-    assert command[command.index("--embeddings-provider") + 1] == "local"
+    assert "--embeddings-provider" not in command
+    assert command[command.index("--embeddings-target") + 1] == "http://127.0.0.1:60174"
     assert command[command.index("--redirect-poll") + 1] == "2.5"

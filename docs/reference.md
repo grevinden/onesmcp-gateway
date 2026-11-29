@@ -11,18 +11,40 @@
 | `ROUTERAI_API_KEY` | HTTP API | `/v1/embeddings` (`baai/bge-m3`, 1024), `/v1/rerank` (`cohere/rerank-v3.5`), чат | аналитику `routerai__*` |
 | `ROUTERAI_MCP_TOKEN` | MCP | `routerai__*`: модели, цены, баланс, выписка, история | эмбеддинги и реранк: в MCP нет инструмента, возвращающего вектор |
 
-Поведение при разных наборах ключей:
+Порядок расчёта фиксирован: tower (бесплатно) → RouterAI (платно) → локальная
+служба на этой машине (медленно, но всегда). Доступность проверяется в каждом
+запросе.
 
 | Набор | Расчёт эмбеддингов | Аналитика `routerai__*` |
 |---|---|---|
-| только `ROUTERAI_API_KEY` | RouterAI (в режиме `auto`) | нет |
-| только `ROUTERAI_MCP_TOKEN` | локальная служба (провайдер `local`); без неё перехват не включается | да |
-| оба | RouterAI | да |
-| ни одного | локальная служба (провайдер `local`); без неё перехват не включается | нет |
+| только `ROUTERAI_API_KEY` | tower → RouterAI → локальная служба | нет |
+| только `ROUTERAI_MCP_TOKEN` | tower → локальная служба (RouterAI без ключа пропускается) | да |
+| оба | tower → RouterAI → локальная служба | да |
+| ни одного | tower → локальная служба | нет |
 
-Без `ROUTERAI_API_KEY` и без доступной локальной службы `auto` выбирает RouterAI без ключа, `EmbeddingsRedirect.start()` видит, что провайдер не настроен, и **не включает перехват**: `/health` показывает `active=false`, причину в `selection_reason` и текст в `error`, а службы one-s-mcp продолжают считать локально.
+Локальная служба — последнее звено и источник sparse-весов (BM25). Если она не
+ответила, гибридный запрос завершается ошибкой `sparse_unavailable`, а не
+отдаёт плотный вектор без BM25. Перехват включается независимо от доступности
+звеньев: цепочка проверяет их на каждом запросе, поэтому tower или RouterAI
+могут появиться позже без перезапуска гейтвея.
 
 Платные инструменты MCP (`send_message`, `generate_image`) не публикуются и отвергаются вызовом.
+
+## Машина-помощник (tower)
+
+tower — Linux-машина с GPU, на которой запущена служба `onesmcp-embeddings`
+(репозиторий `grevinden/onesmcp-embeddings`, версия 0.1.2). Это клон расчётной
+части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
+`/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
+моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
+
+Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 onesmcp-embeddings-linux`,
+systemd-юнит `onesmcp-embeddings.service` из того же репозитория. Слушает
+`127.0.0.1:60174`; для доступа по сети — `ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и
+ограничение порта фаерволом (авторизации нет). Проверка — `GET /stats`:
+`model_loaded`, `reranker_loaded`, `device`. Пока tower доступен, гейтвей
+считает на нём всё; поиск и слияние остаются на Windows. Подробнее — в
+[README](../README.md#машина-помощник-tower).
 
 ## Переменные окружения
 
@@ -38,10 +60,8 @@
 | `ROUTERAI_TIMEOUT` | `120` | таймаут API, с |
 | `ROUTERAI_MCP_URL` | `https://routerai.ru/api/v1/mcp` | MCP-endpoint |
 | `ROUTERAI_MCP_TIMEOUT` | `300` | таймаут вызова MCP, с |
-| `ONESMCP_EMBEDDINGS_PROVIDER` | `auto` | `auto`, `local` или `routerai` |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес локальной службы; в `auto` имеет приоритет |
+| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
 | `ONESMCP_EMBEDDINGS_TIMEOUT` | `3600` | таймаут локального гибридного расчёта, с |
-| `ONESMCP_SPARSE_MODE` | `local` | `local` (лёгкие sparse локально) или `off` |
 | `ONESMCP_GW_HOST` | `0.0.0.0` | адрес прослушивания |
 | `ONESMCP_GW_PORT` | `60180` | порт гейтвея |
 | `ONESMCP_DESKTOP_DB` | `%APPDATA%\ru.onesmcp.desktop\state.db` | БД настроек десктопа |
@@ -56,8 +76,7 @@
 | `--port` | порт (по умолчанию `60180`) |
 | `--state-db` | явный путь к `state.db` десктопа |
 | `--log-level` | уровень логирования |
-| `--embeddings-provider` | `auto`, `local` или `routerai` |
-| `--embeddings-target` | адрес локальной службы |
+| `--embeddings-target` | адрес машины-помощника (tower) |
 | `--redirect-poll` | период проверки `port_embeddings`, с |
 | `--no-embeddings-redirect` | отключить перехват эмбеддингов |
 | `--event-log` | писать в журнал событий Windows вместо stderr (используется службой) |
@@ -73,7 +92,7 @@
 | `embeddings_redirect.active` | работает ли перехват сейчас |
 | `embeddings_redirect.port` | текущий `port_embeddings` из `state.db` |
 | `embeddings_redirect.http_port` | порт HTTP-роутера гейтвея |
-| `embeddings_redirect.selection_reason` | почему выбран этот провайдер |
+| `embeddings_redirect.selection_reason` | порядок цепочки и причина |
 | `embeddings_redirect.busy_with` | `indexing`, `search` или `null` |
 | `embeddings_redirect.bulk_requests` | сколько пакетных запросов (`bulk=true`) прошло |
 | `embeddings_redirect.search_requests` | сколько поисковых запросов прошло |
@@ -82,7 +101,10 @@
 | `embeddings_redirect.requests` | всего запросов через роутер |
 | `embeddings_redirect.provider_calls` | вызовов провайдера |
 | `embeddings_redirect.errors`, `last_error` | ошибки роутера |
-| `embeddings_redirect.provider` | провайдер, модель, счётчики, `api_key_configured` |
+| `embeddings_redirect.provider` | звенья цепочки, счётчики, фолбэки |
+| `embeddings_redirect.provider.by_tier` | сколько успешных вызовов на каждом звене |
+| `embeddings_redirect.provider.fallbacks` | сколько раз звено отказало и запрос ушёл дальше |
+| `embeddings_redirect.provider.last_fallback` | последний отказ и его причина |
 | `embeddings_redirect.packets_in`, `packets_out`, `own_packets` | счётчики перехвата |
 | `embeddings_redirect.pids`, `last_pid` | процессы, чьи запросы перехвачены |
 | `routerai_mcp.configured` | задан ли `ROUTERAI_MCP_TOKEN` |

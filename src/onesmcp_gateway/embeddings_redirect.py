@@ -32,9 +32,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 
 from .routerai import ProviderError, RouterAIProvider
 
@@ -218,47 +216,6 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         else:
             self._send({"error": "не найдено"}, 404)
 
-    def _local_sparse(
-        self, texts: list[str], batch_size: int, bulk: bool
-    ) -> list[tuple[list[int], list[float]]]:
-        """Точные, но лёгкие lexical sparse-веса от локальной службы."""
-        port = self.server.local_port()
-        if port is None:
-            raise ProviderError(
-                "локальная служба эмбеддингов недоступна",
-                code="local_embeddings_unavailable",
-            )
-        body = json.dumps(
-            {"texts": texts, "batch_size": batch_size, "bulk": bulk}
-        ).encode("utf-8")
-        request = Request(
-            f"http://127.0.0.1:{port}/encode_hybrid",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        # Исходящий пакет нашего же процесса не перехватывается (см. PID-фильтр).
-        timeout = 3600 if bulk else self.server.provider.config.timeout
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-            raise ProviderError(
-                f"локальная служба sparse-весов: {exc}",
-                code="local_embeddings_failed",
-            ) from None
-        vectors = result.get("vectors")
-        if not isinstance(vectors, list) or len(vectors) != len(texts):
-            raise ProviderError(
-                "локальная служба вернула неверное число sparse-векторов",
-                code="local_embeddings_failed",
-            )
-        return [
-            (vector.get("sparse_indices") or [], vector.get("sparse_values") or [])
-            for vector in vectors
-            if isinstance(vector, dict)
-        ]
-
     @staticmethod
     def _rerank_group(obj: dict[str, Any]) -> tuple[str, list[tuple[Any, str]]]:
         query = obj.get("query")
@@ -305,29 +262,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 server.note_batch(bulk=bulk, texts=len(texts))
                 noted = True
 
-                # Локальная служба сама считает точные dense+sparse — один вызов.
-                if getattr(server.provider, "native_hybrid", False):
-                    vectors = server.provider.hybrid(texts, batch_size, bulk)
-                    server.provider_calls += 1
-                    self._send({"vectors": vectors})
-                    return
-
-                dense = server.provider.embeddings(texts)
+                vectors = server.provider.hybrid(texts, batch_size, bulk)
                 server.provider_calls += 1
-                sparse: list[tuple[list[int], list[float]]] | None = None
-                if server.provider.config.sparse_mode == "local":
-                    sparse = self._local_sparse(texts, batch_size, bulk)
-                result = []
-                for index, vector in enumerate(dense):
-                    ids, values = sparse[index] if sparse else ([], [])
-                    result.append(
-                        {
-                            "dense": vector,
-                            "sparse_indices": ids,
-                            "sparse_values": values,
-                        }
-                    )
-                self._send({"vectors": result})
+                self._send({"vectors": vectors})
                 return
 
             if path == "/rerank":

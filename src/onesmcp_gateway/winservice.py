@@ -87,7 +87,6 @@ def build_command(config: dict[str, Any]) -> list[str]:
         ("--host", "host"),
         ("--port", "port"),
         ("--log-level", "log_level"),
-        ("--embeddings-provider", "embeddings_provider"),
         ("--embeddings-target", "embeddings_target"),
         ("--redirect-poll", "redirect_poll"),
     ):

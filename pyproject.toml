@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "onesmcp-gateway"
-version = "0.4.0"
-description = "Сетевой MCP-гейтвей к службам one-s-mcp с вычислением эмбеддингов через RouterAI и аналитическим MCP-прокси"
+version = "0.5.0"
+description = "Сетевой MCP-гейтвей к службам one-s-mcp с цепочкой tower → RouterAI → локальная служба и аналитическим MCP-прокси"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
@@ -36,3 +36,8 @@ Homepage = "https://github.com/grevinden/onesmcp-gateway"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/onesmcp_gateway"]
+
+[tool.pytest.ini_options]
+markers = [
+  "live: реальные вызовы tower, RouterAI и локальной службы",
+]

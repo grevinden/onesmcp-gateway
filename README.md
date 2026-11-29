@@ -1,6 +1,6 @@
 # onesmcp-gateway
 
-Один MCP-адрес для всех локальных служб one-s-mcp и расчёт эмбеддингов через RouterAI или собственную GPU-службу. Работает на Windows как служба с автозапуском.
+Один MCP-адрес для всех локальных служб one-s-mcp и расчёт эмбеддингов на своей GPU-службе (tower), через RouterAI или локально. Работает на Windows как служба с автозапуском.
 
 ## Что это
 
@@ -16,8 +16,9 @@ flowchart LR
     G --> S3["остальные службы"]
     S2 -->|"127.0.0.1:port_embeddings"| W["Перехват WinDivert"]
     W --> H["HTTP-роутер гейтвея"]
-    H -->|"dense и rerank"| RA["RouterAI"]
-    H -->|"sparse"| LS["Локальная служба"]
+    H -->|"первым, если доступен"| T["tower (GPU)"]
+    H -->|"dense и rerank, если tower недоступен"| RA["RouterAI"]
+    H -->|"sparse, если tower недоступен"| LS["Локальная служба"]
     G -->|"routerai__*"| M["RouterAI MCP"]
 ```
 
@@ -28,28 +29,71 @@ sequenceDiagram
     participant S as Служба one-s-mcp
     participant W as WinDivert
     participant G as HTTP-роутер
-    participant R as RouterAI
-    participant L as Локальная служба
+    participant T as tower (GPU)
     S->>W: POST /encode_hybrid
     W->>G: пакет на порт роутера
-    G->>R: /v1/embeddings — dense
-    G->>L: /encode_hybrid — sparse
-    R-->>G: 1024-мерный вектор
-    L-->>G: sparse-веса
+    G->>T: /encode_hybrid — dense + sparse
+    T-->>G: dense + sparse
+    Note over G: если tower недоступен —<br/>RouterAI считает dense, локальная служба — sparse
     G-->>W: ответ в формате службы
     W-->>S: vectors
 ```
 
-Перехваченные запросы превращаются в вызовы выбранного провайдера:
+Перехваченные запросы обслуживает цепочка из трёх звеньев. Порядок — по цене:
+сначала бесплатная машина-помощник (tower), затем платный RouterAI, последней —
+локальная служба на этой машине. Доступность проверяется в каждом запросе:
+если звено не ответило, запрос уходит следующему.
 
-| Вызов службы one-s-mcp | Провайдер `routerai` | Провайдер `local` |
-|---|---|---|
-| `POST /encode` | `POST /v1/embeddings` (`baai/bge-m3`) | `POST /encode` локальной службы |
-| `POST /encode_hybrid` | dense RouterAI + лёгкие sparse локально | один `POST /encode_hybrid` локальной службы |
-| `POST /rerank` | `POST /v1/rerank` (`cohere/rerank-v3.5`) | `POST /rerank` локальной службы |
-| `GET /stats`, `/health` | подставной ответ с `device=cuda` | ответ реальной службы |
+| Вызов службы one-s-mcp | tower | RouterAI | локальная служба |
+|---|---|---|---|
+| `POST /encode` | `POST /encode` | `POST /v1/embeddings` | `POST /encode` |
+| `POST /encode_hybrid` | `POST /encode_hybrid` (dense+sparse) | dense от RouterAI, sparse у локальной службы | `POST /encode_hybrid` |
+| `POST /rerank` | `POST /rerank` | `POST /v1/rerank` | `POST /rerank` |
+| `GET /stats`, `/health` | — | — | синтетический ответ цепочки |
 
-RouterAI не возвращает разреженные веса bge-m3: в OpenAPI-схеме и реальном ответе есть только `embedding`. Поэтому по умолчанию включён `ONESMCP_SPARSE_MODE=local`: RouterAI считает тяжёлый dense-вектор и rerank, а лёгкие lexical sparse-веса запрашиваются у локальной службы. Это дешёвая часть расчёта; PID-фильтр не даёт собственному запросу гейтвея попасть в перехват. Явное значение `off` оставляет `sparse_indices`/`sparse_values` пустыми — поиск деградирует в плотный вектор + rerank.
+RouterAI не возвращает разреженные веса bge-m3: в OpenAPI-схеме и реальном ответе есть только `embedding`. Поэтому при расчёте на RouterAI плотный вектор приходит от него, а sparse-веса (BM25) — всегда от службы с bge-m3, то есть от локальной. Если локальная служба не ответила, гибридный запрос завершается ошибкой `sparse_unavailable`: молчаливой деградации до плотного вектора нет. PID-фильтр не даёт собственному запросу гейтвея попасть в перехват.
+
+### Машина-помощник (tower)
+
+tower — отдельная Linux-машина с видеокартой, на которой запущена служба
+`onesmcp-embeddings` из проекта
+[onesmcp-embeddings](https://github.com/grevinden/onesmcp-embeddings). Это не
+вторая установка one-s-mcp и не второй гейтвей: только HTTP-служба расчёта,
+которая говорит тем же протоколом, что встроенная `mcp_embeddings`.
+
+| Роут | Что считает |
+|---|---|
+| `GET /stats`, `GET /health` | состояние модели и реранкера |
+| `POST /encode` | плотные векторы `BAAI/bge-m3` |
+| `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
+| `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
+
+Ставится на Linux с Python 3.11+ и GPU:
+
+```bash
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+    onesmcp-embeddings-linux
+```
+
+Готовый юнит systemd — `onesmcp-embeddings.service` в том же репозитории. Для
+автозапуска без входа в сессию: `loginctl enable-linger "$USER"`. По умолчанию
+служба слушает `127.0.0.1:60174`; чтобы гейтвей видел её по сети, задайте
+`ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и ограничьте порт `60174` доверенными
+адресами — авторизации у службы нет. Модели скачиваются при первом старте в
+`HF_HOME` (по умолчанию `~/.cache/huggingface`).
+
+На Windows имя `onesmcp-embeddings` должно резолвиться в адрес tower (запись в
+`hosts` или DNS): по умолчанию гейтвей ходит на
+`http://onesmcp-embeddings:60174`. Проверка:
+
+```bash
+curl -s http://onesmcp-embeddings:60174/stats
+```
+
+Ожидаемо: `"model_loaded":true`, `"reranker_loaded":true`, `"device":"cuda"`,
+`"model_name":"BAAI/bge-m3"`. Пока tower отвечает, все три расчёта — dense,
+sparse (BM25) и rerank — идут на него, и это бесплатно. Поиск, слияние выдачи и
+базы остаются на Windows: tower считает только векторы и оценки.
 
 ### Про пропуск расчёта one-s-mcp
 
@@ -62,7 +106,7 @@ RouterAI не возвращает разреженные веса bge-m3: в Op
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.4.0 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.0 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 
@@ -161,7 +205,7 @@ flowchart TD
 .\.venv\Scripts\onesmcp-gateway-service.exe status
 ```
 
-Доступны команды `install`, `remove`, `start`, `stop`, `restart`, `status`. В `%PROGRAMDATA%\onesmcp-gateway\service.json` лежит только явный путь к `state.db`: `%APPDATA%` у `LocalSystem` указывает в другой профиль. Хост, порт, провайдер эмбеддингов и уровень лога читаются из окружения службы (`ONESMCP_GW_HOST`, `ONESMCP_GW_PORT`, `ONESMCP_EMBEDDINGS_PROVIDER`, `ONESMCP_EMBEDDINGS_TARGET`, `ONESMCP_GW_LOG`, `ONESMCP_GW_REDIRECT_POLL`). Смена этих переменных не требует переустановки службы — достаточно её перезапустить.
+Доступны команды `install`, `remove`, `start`, `stop`, `restart`, `status`. В `%PROGRAMDATA%\onesmcp-gateway\service.json` лежит только явный путь к `state.db`: `%APPDATA%` у `LocalSystem` указывает в другой профиль. Хост, порт, адрес машины-помощника и уровень лога читаются из окружения службы (`ONESMCP_GW_HOST`, `ONESMCP_GW_PORT`, `ONESMCP_EMBEDDINGS_TARGET`, `ONESMCP_GW_LOG`, `ONESMCP_GW_REDIRECT_POLL`). Смена этих переменных не требует переустановки службы — достаточно её перезапустить.
 
 Дочерний процесс запускается с `--event-log`: логи гейтвея, старт и перезапуски пишутся в журнал `Application` с источником `onesmcp-gateway`. Источник регистрируется при установке. Старую задачу планировщика `one-s-mcp-gateway` после установки службы нужно отключить, чтобы не было двух копий гейтвея.
 
@@ -177,22 +221,24 @@ flowchart TD
 
 ### Выбор источника расчёта
 
-Всё управляется настройками. Переменная `ONESMCP_EMBEDDINGS_PROVIDER` принимает `auto` (по умолчанию), `local` или `routerai`.
+Порядок фиксирован и продиктован ценой: сначала бесплатная машина-помощник
+(tower), затем платный RouterAI, последней — медленная локальная служба на этой
+машине. Проверка идёт в каждом запросе, а не один раз при старте.
 
 ```mermaid
-flowchart TD
-    A["ONESMCP_EMBEDDINGS_PROVIDER"] -->|"local"| L["Локальная служба"]
-    A -->|"routerai"| R["RouterAI"]
-    A -->|"auto"| B{"Задан ONESMCP_EMBEDDINGS_TARGET?"}
-    B -->|"да, служба отвечает"| L
-    B -->|"нет"| C{"Задан ROUTERAI_API_KEY?"}
-    C -->|"да"| R
-    C -->|"нет"| D{"Адрес по умолчанию отвечает?"}
-    D -->|"да"| L
-    D -->|"нет"| R
+flowchart LR
+    Q["Запрос /encode, /encode_hybrid, /rerank"] --> T{"tower отвечает?"}
+    T -->|"да"| TW["Считает tower"]
+    T -->|"нет"| R{"RouterAI настроен и отвечает?"}
+    R -->|"да"| RW["Считает RouterAI"]
+    R -->|"нет"| L["Считает локальная служба"]
 ```
 
-При `ONESMCP_EMBEDDINGS_PROVIDER=local` используется локальная служба со всеми точными sparse-весами одним вызовом `/encode_hybrid`. При `routerai` — только OpenAI-совместимый API. MCP-прокси работает отдельно: он просто публикует аналитические инструменты, если есть `ROUTERAI_MCP_TOKEN`. Расчётных инструментов у MCP-сервера RouterAI нет, поэтому он не является бэкендом для эмбеддингов — через него идут только `routerai__*` (каталог, баланс, история).
+Локальная служба — последнее звено и источник sparse-весов (BM25). Если
+RouterAI считает dense, sparse всё равно запрашивается у неё; если не отвечает
+и она, гибридный запрос возвращает ошибку `sparse_unavailable`, а не тихо
+теряет BM25. MCP-прокси работает отдельно: он публикует только аналитические
+`routerai__*` и не участвует в расчёте эмбеддингов.
 
 Отключить перехват можно флагом `--no-embeddings-redirect`.
 
@@ -222,17 +268,19 @@ flowchart TD
   "embeddings_redirect": {
     "active": true,
     "port": 58682,
-    "selection_reason": "задан ROUTERAI_API_KEY",
+    "selection_reason": "tower → RouterAI → локальная служба",
     "busy_with": null,
     "bulk_requests": 0,
     "search_requests": 0,
     "provider": {
-      "provider": "routerai",
-      "model": "baai/bge-m3",
-      "sparse_mode": "local",
-      "api_key_configured": true,
-      "requests": 12,
-      "errors": 0
+      "provider": "chain",
+      "order": ["tower", "routerai", "local"],
+      "by_tier": {"tower": 0, "routerai": 12, "local": 3},
+      "fallbacks": 3,
+      "last_fallback": "routerai: ...",
+      "tower": {"base_url": "http://onesmcp-embeddings:60174", "requests": 0, "errors": 0},
+      "routerai": {"api_key_configured": true, "requests": 12, "errors": 0},
+      "local": {"dynamic_port": true, "requests": 3, "errors": 0}
     }
   },
   "routerai_mcp": {
@@ -250,10 +298,10 @@ flowchart TD
 | `services` | каждая служба: онлайн или нет, сколько баз |
 | `embeddings_redirect.active` | работает ли перехват |
 | `embeddings_redirect.port` | текущий `port_embeddings` |
-| `embeddings_redirect.selection_reason` | почему выбран этот провайдер |
+| `embeddings_redirect.selection_reason` | порядок цепочки и причина |
 | `embeddings_redirect.busy_with` | `indexing`, `search` или `null` |
 | `embeddings_redirect.bulk_requests`, `search_requests` | сколько запросов каждого типа |
-| `embeddings_redirect.provider` | провайдер, модель, счётчики, признак ключа |
+| `embeddings_redirect.provider` | звенья цепочки, счётчики, фолбэки |
 | `embeddings_redirect.errors`, `last_error` | ошибки перехвата |
 | `routerai_mcp.connected`, `allowed_tools`, `blocked_tools` | состояние MCP-прокси |
 
@@ -304,10 +352,11 @@ Get-WinEvent -LogName Application -MaxEvents 20 |
 |---|---|---|
 | `ROUTERAI_API_KEY` | — | ключ OpenAI-совместимого API (`sk-...`) |
 | `ROUTERAI_MCP_TOKEN` | — | токен MCP-сервера (`rmcp-...`) |
-| `ONESMCP_EMBEDDINGS_PROVIDER` | `auto` | `auto`, `local` или `routerai` |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес локальной службы; в `auto` имеет приоритет |
-| `ONESMCP_SPARSE_MODE` | `local` | `local` (лёгкие sparse локально) или `off` |
+| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
 | `ONESMCP_GW_HOST` / `ONESMCP_GW_PORT` | `0.0.0.0` / `60180` | адрес и порт гейтвея |
+
+Порядок звеньев фиксирован: tower → RouterAI → локальная служба. Отдельной
+переменной выбора провайдера и режима sparse больше нет.
 
 Полный список переменных, флаги командной строки, поля `/health` и команды службы — в [docs/reference.md](docs/reference.md).
 

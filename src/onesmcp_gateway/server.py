@@ -315,17 +315,11 @@ def main(argv: list[str] | None = None) -> None:
         help="писать лог в журнал событий Windows вместо stderr",
     )
     parser.add_argument(
-        "--embeddings-provider",
-        choices=("auto", "local", "routerai"),
-        default=os.environ.get("ONESMCP_EMBEDDINGS_PROVIDER", "auto"),
-        help="источник расчёта: auto (по настройкам), local или routerai",
-    )
-    parser.add_argument(
         "--embeddings-target",
         default=os.environ.get("ONESMCP_EMBEDDINGS_TARGET", ""),
         help=(
-            "адрес локальной службы эмбеддингов; если задан и доступен, "
-            f"имеет приоритет в auto (по умолчанию {DEFAULT_TARGET})"
+            "адрес машины-помощника (tower) — первого звена цепочки "
+            f"(по умолчанию {DEFAULT_TARGET})"
         ),
     )
     parser.add_argument(
@@ -355,7 +349,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("httpx2").setLevel(logging.WARNING)
 
     provider, selection_reason = build_provider(
-        args.embeddings_provider, args.embeddings_target
+        args.embeddings_target, state_db=args.state_db
     )
     routerai_mcp = RouterAIMCPProxy.from_env()
     logger.info("провайдер эмбеддингов: %s (%s)", provider.name, selection_reason)
