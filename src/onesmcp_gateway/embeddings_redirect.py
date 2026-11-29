@@ -35,7 +35,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from .routerai import ProviderError, RouterAIProvider
+from .routerai import ProviderError
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +154,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     def _local_sparse(
         self, texts: list[str], batch_size: int, bulk: bool
     ) -> list[tuple[list[int], list[float]]]:
-        """Точные sparse-веса от оригинальной локальной службы (медленно)."""
+        """Точные, но лёгкие lexical sparse-веса от локальной службы."""
         port = self.server.local_port()
         if port is None:
             raise ProviderError(
@@ -223,27 +223,34 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
 
             if path == "/encode_hybrid":
                 texts = self._texts(obj)
+                batch_size = obj.get("batch_size", 64)
+                if not isinstance(batch_size, int) or isinstance(batch_size, bool):
+                    batch_size = 64
+                bulk = bool(obj.get("bulk", True))
+
+                # Локальная служба сама считает точные dense+sparse — один вызов.
+                if getattr(server.provider, "native_hybrid", False):
+                    vectors = server.provider.hybrid(texts, batch_size, bulk)
+                    server.provider_calls += 1
+                    self._send({"vectors": vectors})
+                    return
+
                 dense = server.provider.embeddings(texts)
                 server.provider_calls += 1
                 sparse: list[tuple[list[int], list[float]]] | None = None
                 if server.provider.config.sparse_mode == "local":
-                    batch_size = obj.get("batch_size", 64)
-                    if not isinstance(batch_size, int) or isinstance(batch_size, bool):
-                        batch_size = 64
-                    sparse = self._local_sparse(
-                        texts, batch_size, bool(obj.get("bulk", True))
-                    )
-                vectors = []
+                    sparse = self._local_sparse(texts, batch_size, bulk)
+                result = []
                 for index, vector in enumerate(dense):
                     ids, values = sparse[index] if sparse else ([], [])
-                    vectors.append(
+                    result.append(
                         {
                             "dense": vector,
                             "sparse_indices": ids,
                             "sparse_values": values,
                         }
                     )
-                self._send({"vectors": vectors})
+                self._send({"vectors": result})
                 return
 
             if path == "/rerank":
@@ -361,16 +368,18 @@ if sys.platform == "win32":
 
 
 class EmbeddingsRedirect:
-    """Следит за port_embeddings и отдаёт его запросы провайдеру RouterAI."""
+    """Следит за port_embeddings и отдаёт его запросы выбранному провайдеру."""
 
     def __init__(
         self,
         state_db: Path,
-        provider: RouterAIProvider,
+        provider: Any,
         poll_interval: float = 1.0,
+        selection_reason: str = "",
     ) -> None:
         self.state_db = Path(state_db)
         self.provider = provider
+        self.selection_reason = selection_reason
         self.poll_interval = poll_interval
         self._router: _EmbeddingHTTPServer | None = None
         self._proxy: object | None = None
@@ -388,7 +397,7 @@ class EmbeddingsRedirect:
             logger.warning(self.error)
             return self
         if not self.provider.config.configured:
-            self.error = "не задан ROUTERAI_API_KEY — перехват не включён"
+            self.error = "провайдер эмбеддингов не настроен — перехват не включён"
             logger.warning(self.error)
             return self
         self._router = _EmbeddingHTTPServer(
@@ -403,9 +412,10 @@ class EmbeddingsRedirect:
         ).start()
         self._thread.start()
         logger.info(
-            "перехват эмбеддингов запущен: state.db=%s, провайдер=%s, HTTP=%d",
+            "перехват эмбеддингов запущен: state.db=%s, провайдер=%s (%s), HTTP=%d",
             self.state_db,
             self.provider.name,
+            self.selection_reason,
             self._router.server_address[1],
         )
         return self
@@ -444,6 +454,7 @@ class EmbeddingsRedirect:
             "active": proxy is not None,
             "port": self._port,
             "provider": self.provider.status(),
+            "selection_reason": self.selection_reason,
             "error": self.error,
         }
         if router is not None:

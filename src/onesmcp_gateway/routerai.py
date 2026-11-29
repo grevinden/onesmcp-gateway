@@ -4,10 +4,11 @@
 RouterAI говорит на OpenAI-совместимом языке: ``POST /v1/embeddings`` отдаёт
 плотные векторы bge-m3, ``POST /v1/rerank`` — оценки релевантности пар.
 Разреженных весов bge-m3 в его ответе нет: в OpenAPI схеме и в реальном ответе
-есть только ``embedding``. Поэтому гибридный протокол сохраняется, но по
-умолчанию sparse-части пусты (это допустимый режим самой службы one-s-mcp:
-поиск деградирует в чистый плотный). Точные sparse-веса можно получать от
-оригинальной локальной службы, включив ``ONESMCP_SPARSE_MODE=local``.
+есть только ``embedding``. Поэтому по умолчанию включается
+``ONESMCP_SPARSE_MODE=local``: тяжёлый dense-вектор и rerank считает RouterAI,
+а лёгкие lexical sparse-веса запрашиваются у оригинальной локальной службы.
+Режим ``off`` оставляет sparse-части пустыми — поиск деградирует в плотный
+вектор + rerank.
 
 Секрет читается из окружения и никуда не пишется: ни в логи, ни в статус,
 ни в сообщения об ошибках.
@@ -37,7 +38,7 @@ class RouterAIConfig:
     model: str = "baai/bge-m3"
     rerank_model: str = "cohere/rerank-v3.5"
     timeout: float = 120.0
-    sparse_mode: str = "off"
+    sparse_mode: str = "local"
 
     @classmethod
     def from_env(cls, **overrides: Any) -> "RouterAIConfig":
@@ -51,7 +52,7 @@ class RouterAIConfig:
                 "ROUTERAI_RERANK_MODEL", "cohere/rerank-v3.5"
             ),
             "timeout": float(os.environ.get("ROUTERAI_TIMEOUT", "120")),
-            "sparse_mode": os.environ.get("ONESMCP_SPARSE_MODE", "off").strip().lower(),
+            "sparse_mode": os.environ.get("ONESMCP_SPARSE_MODE", "local").strip().lower(),
         }
         values.update({k: v for k, v in overrides.items() if v is not None})
         config = cls(**values)

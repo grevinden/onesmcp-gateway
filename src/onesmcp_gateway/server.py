@@ -34,8 +34,9 @@ from .backends import (
     refresh_all,
 )
 from .config import BaseInfo, default_state_db, read_desktop
-from .embeddings_redirect import EmbeddingsRedirect
-from .routerai import ProviderError, RouterAIConfig, RouterAIProvider
+from .embeddings_redirect import DEFAULT_TARGET, EmbeddingsRedirect
+from .providers import build_provider
+from .routerai import ProviderError
 from .routerai_mcp import RouterAIMCPProxy
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,6 @@ class GatewayServer(MCPServer):
     def __init__(
         self,
         state_db: Path,
-        provider: RouterAIProvider | None = None,
         routerai_mcp: RouterAIMCPProxy | None = None,
     ) -> None:
         # Атрибуты должны существовать до super(): lifespan вызывается фреймворком
@@ -83,7 +83,6 @@ class GatewayServer(MCPServer):
         self.services: dict[str, ServiceState] = {}
         self.embeddings_redirect: EmbeddingsRedirect | None = None
         self.routerai = routerai_mcp or RouterAIMCPProxy.from_env()
-        self._provider = provider or RouterAIProvider(RouterAIConfig.from_env())
         super().__init__(
             name="one-s-mcp-gateway",
             version=__version__,
@@ -310,6 +309,20 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--log-level", default=os.environ.get("ONESMCP_GW_LOG", "INFO"))
     parser.add_argument(
+        "--embeddings-provider",
+        choices=("auto", "local", "routerai"),
+        default=os.environ.get("ONESMCP_EMBEDDINGS_PROVIDER", "auto"),
+        help="источник расчёта: auto (по настройкам), local или routerai",
+    )
+    parser.add_argument(
+        "--embeddings-target",
+        default=os.environ.get("ONESMCP_EMBEDDINGS_TARGET", ""),
+        help=(
+            "адрес локальной службы эмбеддингов; если задан и доступен, "
+            f"имеет приоритет в auto (по умолчанию {DEFAULT_TARGET})"
+        ),
+    )
+    parser.add_argument(
         "--redirect-poll",
         type=float,
         default=float(os.environ.get("ONESMCP_GW_REDIRECT_POLL", "1")),
@@ -330,12 +343,18 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
 
-    provider = RouterAIProvider(RouterAIConfig.from_env())
+    provider, selection_reason = build_provider(
+        args.embeddings_provider, args.embeddings_target
+    )
     routerai_mcp = RouterAIMCPProxy.from_env()
+    logger.info("провайдер эмбеддингов: %s (%s)", provider.name, selection_reason)
 
     # Перехватываем текущий port_embeddings и следим за его сменой.
     redirect = EmbeddingsRedirect(
-        args.state_db, provider=provider, poll_interval=args.redirect_poll
+        args.state_db,
+        provider=provider,
+        poll_interval=args.redirect_poll,
+        selection_reason=selection_reason,
     )
     if not args.no_embeddings_redirect:
         try:
@@ -344,9 +363,7 @@ def main(argv: list[str] | None = None) -> None:
             logger.warning("проброс эмбеддингов не запущен: %s", exc)
             redirect.error = repr(exc)
 
-    gateway = GatewayServer(
-        args.state_db, provider=provider, routerai_mcp=routerai_mcp
-    )
+    gateway = GatewayServer(args.state_db, routerai_mcp=routerai_mcp)
     gateway.embeddings_redirect = redirect
 
     @gateway.custom_route("/health", methods=["GET"])

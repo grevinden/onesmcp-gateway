@@ -18,6 +18,8 @@ from onesmcp_gateway.embeddings_redirect import (
     parse_target,
     read_embeddings_port,
 )
+from onesmcp_gateway.providers import LocalEmbeddingsProvider, build_provider
+from onesmcp_gateway.routerai import RouterAIConfig, RouterAIProvider
 from onesmcp_gateway.routerai_mcp import RouterAIMCPConfig, RouterAIMCPProxy
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -256,3 +258,108 @@ def test_routerai_mcp_allows_only_readonly_tools():
     status = proxy.status()
     assert "секретный-токен" not in json.dumps(status, ensure_ascii=False)
     assert status["blocked_tools"] == ["send_message", "generate_image"]
+
+
+def test_default_sparse_mode_is_local(monkeypatch):
+    monkeypatch.delenv("ONESMCP_SPARSE_MODE", raising=False)
+    assert RouterAIConfig.from_env().sparse_mode == "local"
+    monkeypatch.setenv("ONESMCP_SPARSE_MODE", "off")
+    assert RouterAIConfig.from_env().sparse_mode == "off"
+
+
+class _LocalProviderHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        body = json.dumps({"model_loaded": True, "device": "cuda"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if self.path == "/encode_hybrid":
+            result = {
+                "vectors": [
+                    {
+                        "dense": [1.0, 2.0],
+                        "sparse_indices": [4],
+                        "sparse_values": [0.9],
+                    }
+                    for _ in payload.get("texts", [])
+                ]
+            }
+        elif self.path == "/rerank":
+            result = {"scores": [{"a": 0.8}], "available": True}
+        else:
+            result = {"vectors": [[1.0, 2.0]]}
+        body = json.dumps(result).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _local_provider_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalProviderHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def test_local_provider_hybrid_and_rerank():
+    server, thread = _local_provider_server()
+    try:
+        provider = LocalEmbeddingsProvider(
+            type("C", (), {
+                "base_url": f"http://127.0.0.1:{server.server_address[1]}",
+                "timeout": 5.0,
+                "probe_timeout": 5.0,
+                "configured": True,
+            })()  # type: ignore[arg-type]
+        )
+        ok, error = provider.reachable()
+        assert ok and error is None
+        vectors = provider.hybrid(["текст"], 8, False)
+        assert vectors[0]["sparse_indices"] == [4]
+        groups = [("запрос", [("a", "документ")])]
+        assert provider.rerank(groups) == [{"a": 0.8}]
+        assert provider.name == "local"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_build_provider_prefers_explicit_local_target(monkeypatch):
+    server, thread = _local_provider_server()
+    try:
+        target = f"http://127.0.0.1:{server.server_address[1]}"
+        monkeypatch.setenv("ONESMCP_EMBEDDINGS_TARGET", target)
+        monkeypatch.setenv("ONESMCP_EMBEDDINGS_PROVIDER", "auto")
+        monkeypatch.setenv("ROUTERAI_API_KEY", "dummy")
+        provider, reason = build_provider()
+        assert isinstance(provider, LocalEmbeddingsProvider)
+        assert "локальный сервер доступен" in reason
+        assert provider.config.base_url == target
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_build_provider_uses_routerai_without_local_server(monkeypatch):
+    monkeypatch.delenv("ONESMCP_EMBEDDINGS_TARGET", raising=False)
+    monkeypatch.setenv("ONESMCP_EMBEDDINGS_PROVIDER", "auto")
+    monkeypatch.setenv("ROUTERAI_API_KEY", "dummy")
+    monkeypatch.setattr(
+        LocalEmbeddingsProvider, "reachable", lambda self: (False, "offline")
+    )
+    provider, reason = build_provider()
+    assert isinstance(provider, RouterAIProvider)
+    assert "ROUTERAI_API_KEY" in reason
