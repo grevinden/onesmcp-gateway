@@ -309,6 +309,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--log-level", default=os.environ.get("ONESMCP_GW_LOG", "INFO"))
     parser.add_argument(
+        "--event-log",
+        action="store_true",
+        help="писать лог в журнал событий Windows вместо stderr",
+    )
+    parser.add_argument(
         "--embeddings-provider",
         choices=("auto", "local", "routerai"),
         default=os.environ.get("ONESMCP_EMBEDDINGS_PROVIDER", "auto"),
@@ -335,10 +340,15 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    if args.event_log:
+        from .eventlog import configure as configure_event_log
+
+        configure_event_log(args.log_level)
+    else:
+        logging.basicConfig(
+            level=getattr(logging, args.log_level.upper(), logging.INFO),
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
     # Клиент логирует каждый POST к службам на INFO — при опросе баз это шум.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)

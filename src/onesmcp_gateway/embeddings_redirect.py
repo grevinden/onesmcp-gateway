@@ -28,6 +28,7 @@ import os
 import sqlite3
 import sys
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -79,10 +80,52 @@ class _EmbeddingHTTPServer(ThreadingHTTPServer):
         super().__init__(address, _EmbeddingHandler)
         self.provider = provider
         self.local_port = local_port
+        self.lock = threading.Lock()
         self.requests = 0
         self.provider_calls = 0
         self.errors = 0
         self.last_error: str | None = None
+        # Признаки живой индексации. В настоящей службе эмбеддингов держателя
+        # замка называет сам вызвавший: bulk=True → indexing, иначе search
+        # (mcp_embeddings/engine.py, _who_takes). Здесь те же метки берутся из
+        # поля bulk запроса /encode и /encode_hybrid.
+        self.bulk_requests = 0
+        self.search_requests = 0
+        self.in_flight_bulk = 0
+        self.in_flight_search = 0
+        self.last_request_at: str | None = None
+        self.last_batch_texts = 0
+
+    def note_arrival(self) -> None:
+        with self.lock:
+            self.requests += 1
+
+    def note_batch(self, *, bulk: bool, texts: int) -> None:
+        with self.lock:
+            if bulk:
+                self.bulk_requests += 1
+                self.in_flight_bulk += 1
+            else:
+                self.search_requests += 1
+                self.in_flight_search += 1
+            self.last_request_at = datetime.now(timezone.utc).isoformat()
+            self.last_batch_texts = texts
+
+    def finish_batch(self, *, bulk: bool) -> None:
+        with self.lock:
+            if bulk:
+                self.in_flight_bulk = max(0, self.in_flight_bulk - 1)
+            else:
+                self.in_flight_search = max(0, self.in_flight_search - 1)
+
+    def busy_with(self) -> str | None:
+        """Метка держателя замка для /stats и /health."""
+        with self.lock:
+            if self.in_flight_bulk:
+                return "indexing"
+            if self.in_flight_search:
+                return "search"
+            return None
 
 
 class _EmbeddingHandler(BaseHTTPRequestHandler):
@@ -147,7 +190,14 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if path in {"/stats", "/health"}:
-            self._send(self.server.provider.stats())
+            stats = dict(self.server.provider.stats())
+            # Десктоп читает /stats и показывает причину отказа смыслового поиска.
+            # Метка держателя обязана быть честной: настоящая служба называет
+            # bulk «indexing», а запрос поиска — «search».
+            busy = self.server.busy_with()
+            stats["busy_with"] = busy
+            stats["embeddings_busy"] = busy
+            self._send(stats)
         else:
             self._send({"error": "не найдено"}, 404)
 
@@ -212,11 +262,19 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         server = self.server
-        server.requests += 1
+        server.note_arrival()
+        noted = False
+        bulk = True
         try:
             obj = self._read_body()
             if path == "/encode":
-                vectors = server.provider.embeddings(self._texts(obj))
+                texts = self._texts(obj)
+                # В original-схеме EncodeRequest.bulk по умолчанию true, но его
+                # можно явно выключить — тогда это поисковый вызов.
+                bulk = bool(obj.get("bulk", True))
+                server.note_batch(bulk=bulk, texts=len(texts))
+                noted = True
+                vectors = server.provider.embeddings(texts)
                 server.provider_calls += 1
                 self._send({"vectors": vectors})
                 return
@@ -227,6 +285,8 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 if not isinstance(batch_size, int) or isinstance(batch_size, bool):
                     batch_size = 64
                 bulk = bool(obj.get("bulk", True))
+                server.note_batch(bulk=bulk, texts=len(texts))
+                noted = True
 
                 # Локальная служба сама считает точные dense+sparse — один вызов.
                 if getattr(server.provider, "native_hybrid", False):
@@ -254,6 +314,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/rerank":
+                bulk = False
+                server.note_batch(bulk=bulk, texts=0)
+                noted = True
                 if "groups" in obj:
                     raw_groups = obj.get("groups")
                     if not isinstance(raw_groups, list):
@@ -285,6 +348,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             server.last_error = repr(exc)
             logger.exception("ошибка обработки запроса эмбеддингов")
             self._send({"error": repr(exc), "code": "gateway_error"}, 500)
+        finally:
+            if noted:
+                server.finish_batch(bulk=bulk)
 
 
 if sys.platform == "win32":
@@ -457,6 +523,11 @@ class EmbeddingsRedirect:
             "port": self._port,
             "provider": self.provider.status(),
             "selection_reason": self.selection_reason,
+            "busy_with": None,
+            "bulk_requests": 0,
+            "search_requests": 0,
+            "last_request_at": None,
+            "last_batch_texts": 0,
             "error": self.error,
         }
         if router is not None:
@@ -467,6 +538,12 @@ class EmbeddingsRedirect:
                     "provider_calls": router.provider_calls,
                     "errors": router.errors,
                     "last_error": router.last_error,
+                    # Счётчики живут в HTTP-роутере: именно он видит поле bulk.
+                    "busy_with": router.busy_with(),
+                    "bulk_requests": router.bulk_requests,
+                    "search_requests": router.search_requests,
+                    "last_request_at": router.last_request_at,
+                    "last_batch_texts": router.last_batch_texts,
                 }
             )
         if proxy is not None:

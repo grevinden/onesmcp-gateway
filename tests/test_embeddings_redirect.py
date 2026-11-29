@@ -14,6 +14,7 @@ from typing import Any
 
 from onesmcp_gateway.embeddings_redirect import (
     DEFAULT_TARGET,
+    EmbeddingsRedirect,
     _EmbeddingHTTPServer,
     parse_target,
     read_embeddings_port,
@@ -130,14 +131,93 @@ def test_router_encode_hybrid_rerank_and_stats():
         )
         assert single == {"scores": {"a": 0.5}, "available": True}
 
-        assert _get(port, "/stats")["device"] == "cuda"
+        stats = _get(port, "/stats")
+        assert stats["device"] == "cuda"
+        assert stats["busy_with"] is None
         assert _get(port, "/health")["model_loaded"] is True
         assert server.requests == 4  # POST учитываются; GET /stats и /health — нет
+        assert server.bulk_requests == 1  # /encode без bulk считается пачкой
+        assert server.search_requests == 3  # гибридный запрос + две переоценки
+        assert server.last_request_at is not None
         assert server.errors == 0
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_encode_bulk_flag_selects_search_counter():
+    provider = FakeProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        _post(port, "/encode", {"texts": ["abc"], "bulk": False})
+        assert server.bulk_requests == 0
+        assert server.search_requests == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_busy_with_shows_active_indexing_batch():
+    class SlowProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def embeddings(self, texts: list[str]) -> list[list[float]]:
+            self.entered.set()
+            assert self.release.wait(5)
+            return super().embeddings(texts)
+
+    provider = SlowProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        worker = threading.Thread(
+            target=lambda: _post(port, "/encode_hybrid", {"texts": ["abc"], "bulk": True}),
+            daemon=True,
+        )
+        worker.start()
+        assert provider.entered.wait(5)
+
+        assert _get(port, "/stats")["busy_with"] == "indexing"
+        assert server.busy_with() == "indexing"
+        assert server.bulk_requests == 1
+        assert server.last_batch_texts == 1
+
+        provider.release.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert _get(port, "/stats")["busy_with"] is None
+        assert server.busy_with() is None
+    finally:
+        provider.release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_redirect_status_reads_counters_from_router(tmp_path):
+    provider = FakeProvider()
+    router = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    router.note_batch(bulk=True, texts=3)
+    redirect = EmbeddingsRedirect(
+        tmp_path / "state.db", provider, selection_reason="тест"
+    )
+    redirect._router = router
+    report = redirect.status()
+    assert report["busy_with"] == "indexing"
+    assert report["bulk_requests"] == 1
+    assert report["last_batch_texts"] == 3
+    router.finish_batch(bulk=True)
+    assert redirect.status()["busy_with"] is None
 
 
 def test_bad_request_is_reported():

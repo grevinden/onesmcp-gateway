@@ -901,11 +901,12 @@ wheels = [
 
 [[package]]
 name = "onesmcp-gateway"
-version = "0.1.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
     { name = "mitmproxy" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
@@ -918,6 +919,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "mitmproxy", specifier = ">=12,<13" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=311" },
 ]
 provides-extras = ["dev"]
 

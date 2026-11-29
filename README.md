@@ -4,7 +4,7 @@
 Публикует один MCP-сервер на все интерфейсы Windows-машины и проксирует вызовы
 к службам, которые слушают только `127.0.0.1`.
 
-В версии 0.3.1 гейтвей:
+В версии 0.4.0 гейтвей:
 
 - направляет тяжёлый расчёт эмбеддингов и реранка через OpenAI-совместимый API
   [RouterAI](https://routerai.ru) — без патча бинарников one-s-mcp и без занятия
@@ -12,7 +12,11 @@
 - сохраняет первый вариант: локальную службу на Linux/tower, если она прописана
   в настройках;
 - публикует аналитические инструменты RouterAI (`routerai__*`) с жёстким
-  запретом платных вызовов моделей.
+  запретом платных вызовов моделей;
+- работает как Windows-служба с автозапуском, перезапуском дочернего процесса и
+  логами в журнале событий `Application`;
+- показывает в `/health`, идёт ли сейчас индексация или поиск, и счётчики
+  запросов эмбеддингов.
 
 ## Зачем это нужно
 
@@ -63,6 +67,8 @@ onesmcp-services ──▶ 127.0.0.1:<port_embeddings>
 - автоматически подхватывает смену портов после перезапуска/перегенерации
   десктопа — фильтр перехвата пересоздаётся без перезапуска гейтвея;
 - показывает состояние перехвата, провайдера и MCP-прокси в `/health`;
+- честно отмечает держателя замка: `indexing` для пачечных запросов
+  (`bulk=true`) и `search` для поисковых, как в исходной службе эмбеддингов;
 - не меняет файлы установки one-s-mcp и не перезапускает службы.
 
 ## Установка и запуск
@@ -80,7 +86,7 @@ uv sync
 Или через `uvx` после публикации релиза:
 
 ```powershell
-uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.3.1 `
+uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.4.0 `
     onesmcp-gateway --host 0.0.0.0 --port 60180
 ```
 
@@ -183,7 +189,8 @@ OpenAI-совместимый API. MCP-прокси работает отдел�
 
 Флаги командной строки: `--host`, `--port`, `--state-db`, `--log-level`,
 `--embeddings-provider`, `--embeddings-target`, `--redirect-poll`,
-`--no-embeddings-redirect`.
+`--no-embeddings-redirect`, `--event-log` (писать в журнал событий Windows
+вместо stderr; используется службой).
 
 ## Подключение агента
 
@@ -224,6 +231,11 @@ Invoke-RestMethod http://127.0.0.1:60180/health
     "active": true,
     "port": 58682,
     "selection_reason": "задан ROUTERAI_API_KEY",
+    "busy_with": null,
+    "bulk_requests": 0,
+    "search_requests": 0,
+    "last_request_at": null,
+    "last_batch_texts": 0,
     "provider": {
       "provider": "routerai",
       "model": "baai/bge-m3",
@@ -256,15 +268,37 @@ Invoke-RestMethod http://127.0.0.1:60180/health
 измерения, косинусная близость с эталоном `1.000000`, максимальная разница
 `~0.0002`. Данные токены и секреты в примерах не приводятся.
 
-## Автозапуск
+## Служба Windows
 
-Пример задачи планировщика при входе пользователя:
+Рекомендуемый способ автозапуска — служба `onesmcp-gateway` (`LocalSystem`,
+автостарт). Она не держит uvicorn в своём процессе, а запускает гейтвей
+дочерним процессом и перезапускает его при аварийном завершении.
 
 ```powershell
-schtasks /create /tn onesmcp-gateway /tr `
-  '"C:\Path\To\onesmcp-gateway\.venv\Scripts\onesmcp-gateway.exe" --host 0.0.0.0 --port 60180' `
-  /sc onlogon /rl highest /f
+# Токены нужны в системном окружении: LocalSystem не видит пользовательские setx.
+[Environment]::SetEnvironmentVariable('ROUTERAI_API_KEY', 'sk-...', 'Machine')
+[Environment]::SetEnvironmentVariable('ROUTERAI_MCP_TOKEN', 'rmcp-...', 'Machine')
+
+.\.venv\Scripts\onesmcp-gateway-service.exe install `
+  --state-db "$env:APPDATA\ru.onesmcp.desktop\state.db"
+.\.venv\Scripts\onesmcp-gateway-service.exe start
+.\.venv\Scripts\onesmcp-gateway-service.exe status
 ```
+
+Доступны команды `install`, `remove`, `start`, `stop`, `restart`, `status`.
+В `%PROGRAMDATA%\onesmcp-gateway\service.json` лежит только явный путь к
+`state.db`: `%APPDATA%` у `LocalSystem` указывает в другой профиль. Хост, порт,
+провайдер эмбеддингов и уровень лога читаются из окружения службы
+(`ONESMCP_GW_HOST`, `ONESMCP_GW_PORT`, `ONESMCP_EMBEDDINGS_PROVIDER`,
+`ONESMCP_EMBEDDINGS_TARGET`, `ONESMCP_GW_LOG`, `ONESMCP_GW_REDIRECT_POLL`).
+Смена этих переменных не требует переустановки службы — достаточно её
+перезапустить.
+
+Дочерний процесс запускается с `--event-log`: логи гейтвея, startup и
+перезапуски пишутся в журнал `Application` с источником `onesmcp-gateway`.
+Источник регистрируется при установке. Старую задачу планировщика
+`one-s-mcp-gateway` после установки службы нужно отключить, чтобы не было
+двух копий гейтвея.
 
 ## Безопасность
 
@@ -293,7 +327,9 @@ uv build
 - `src/onesmcp_gateway/providers.py` — локальный провайдер и выбор по настройкам;
 - `src/onesmcp_gateway/routerai_mcp.py` — аналитический MCP-прокси с allowlist;
 - `src/onesmcp_gateway/embeddings_redirect.py` — перехват `port_embeddings`,
-  HTTP-роутер `/encode`, `/encode_hybrid`, `/rerank`, `/stats`;
+  HTTP-роутер `/encode`, `/encode_hybrid`, `/rerank`, `/stats`, счётчики пачек;
+- `src/onesmcp_gateway/eventlog.py` — обработчик логирования в журнал `Application`;
+- `src/onesmcp_gateway/winservice.py` — Windows-служба и её CLI;
 - `src/onesmcp_gateway/bootstrap.py` — диагностика целостности бинарников one-s-mcp;
 - `tests/` — тесты конфигурации, HTTP-роутера и запрета платных инструментов;
 - `verify.py` — приёмка через LAN-адрес.

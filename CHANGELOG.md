@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+- Gateway можно установить как Windows-службу `onesmcp-gateway` с автозапуском. Служба
+  запускает гейтвей дочерним процессом, перезапускает его при аварийном
+  завершении и хранит в `%PROGRAMDATA%\onesmcp-gateway\service.json` только
+  явный путь к `state.db` (у `LocalSystem` другой `%APPDATA%`).
+- Добавлен `--event-log`: логи гейтвея пишутся в журнал `Application` с
+  источником `onesmcp-gateway`; источник регистрируется при установке службы.
+  В конфиг службы добавлены пути импорта для `pythonservice.exe`, который не
+  обрабатывает `.pth` и edited-установки.
+- В HTTP-роутере эмбеддингов и в `/health` появились честные `busy_with`
+  (`indexing` для `bulk=true`, `search` для поиска), счётчики
+  `bulk_requests`/`search_requests`, `last_request_at` и `last_batch_texts`.
+  Ранее `/stats` всегда показывал `busy_with: null`.
+- Исправлен `/health`: счётчики пачек читаются из HTTP-роутера, а не из объекта
+  `EmbeddingsRedirect`; вызов больше не падает с `AttributeError`.
+- Добавлен CLI `onesmcp-gateway-service` и тесты конфигурации службы.
+  Число тестов: 19.
+
 ## 0.3.1
 
 - Исправлено сообщение в логе перехвата: теперь показывается реально выбранный
