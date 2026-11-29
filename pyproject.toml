@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "onesmcp-gateway"
+version = "0.1.0"
+description = "Сетевой MCP-гейтвей к службам one-s-mcp с прозрачным пробросом эмбеддингов на GPU-хост"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "user" }]
+keywords = ["1c", "one-s-mcp", "mcp", "gateway", "embeddings", "windivert"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: Microsoft :: Windows",
+]
+dependencies = [
+  "mcp>=2.3,<3",
+  # Только как библиотека: WinDivert/PyDivert, Redirect и ClientServerMap.
+  # Сам mitmproxy не запускается.
+  "mitmproxy>=12,<13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+onesmcp-gateway = "onesmcp_gateway.server:main"
+
+[project.urls]
+Homepage = "https://github.com/grevinden/onesmcp-gateway"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/onesmcp_gateway"]
