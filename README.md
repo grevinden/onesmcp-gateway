@@ -4,8 +4,13 @@
 Публикует один MCP-сервер на все интерфейсы Windows-машины и проксирует вызовы
 к службам, которые слушают только `127.0.0.1`.
 
-Дополнительно гейтвей прозрачно направляет расчёт эмбеддингов на отдельную
-машину с GPU — без патча бинарников one-s-mcp и без занятия локального порта.
+В версии 0.2.0 гейтвей дополнительно:
+
+- направляет тяжёлый расчёт эмбеддингов и реранка через OpenAI-совместимый API
+  [RouterAI](https://routerai.ru) — без патча бинарников one-s-mcp и без занятия
+  локального порта;
+- публикует аналитические инструменты самого RouterAI (`routerai__*`) с жёстким
+  запретом платных вызовов моделей.
 
 ## Зачем это нужно
 
@@ -14,29 +19,21 @@
 Переменные окружения и `.env` служб перезаписываются, а правка `.pyd`
 приводит к проверке целостности приложения.
 
-Гейтвей решает обе задачи:
+Гейтвей решает задачи:
 
 1. даёт сети один стабильный MCP-адрес вместо набора локальных портов;
-2. перехватывает локальный порт эмбеддингов и отправляет трафик на GPU-хост
-   через готовый сетевой код [mitmproxy](https://github.com/mitmproxy/mitmproxy)
-   как библиотеку — сам mitmproxy не запускается.
+2. перехватывает локальный порт эмбеддингов и разбирает HTTP-запросы служб,
+   вызывая RouterAI вместо локального CPU-расчёта;
+3. даёт агентам только чтение каталога, баланса и истории RouterAI —
+   платные генерации через гейтвей недоступны.
 
 ### Про встроенный compute-канал one-s-mcp
 
 В сборке one-s-mcp есть переменные `ONESMCP_COMPUTE_PASS` и
-`ONESMCP_COMPUTE_SESSION` — «дверь расчёта» для серверной установки. Первая
-заголовком `x-onesmcp-compute-pass` передаёт секретный пропуск, который дверь
-выпускает при старте и держит только в памяти; вторая заголовком
-`x-onesmcp-compute-session` передаёт публичный номер сеанса, адресующий работу
-к чужой видеокарте и лицензионному месту. Заголовок
-`x-onesmcp-compute-processor` разрешает счёт процессором только для служебной
-подготовки общей базы.
-
-На одиночной Windows-машине обе переменные в окружении служб отсутствуют:
-двери расчёта нет, `embedding_device=cpu`, сеанс не адресуется. Gateway их не
-использует и не перезаписывает — он работает с тем же `ONESMCP_EMBEDDINGS_URL`,
-что выставляет супервизор. Подробный разбор — в отчёте
-`вынос-расчётов-эмбеддингов.md`, раздел 1.1.
+`ONESMCP_COMPUTE_SESSION` — «дверь расчёта» для серверной установки. На
+одиночной Windows-машине их нет: двери расчёта нет, `embedding_device=cpu`,
+сеанс не адресуется. Gateway их не использует и не перезаписывает. Подробный
+разбор — в отчёте `вынос-расчётов-эмбеддингов.md`, раздел 1.1.
 
 ```text
 MCP-агент ──▶ onesmcp-gateway:60180 ──▶ локальные службы one-s-mcp
@@ -44,10 +41,10 @@ MCP-агент ──▶ onesmcp-gateway:60180 ──▶ локальные сл
 onesmcp-services ──▶ 127.0.0.1:<port_embeddings>
                        │ WinDivert / mitmproxy
                        ▼
-                  эфемерный порт гейтвея
-                       │ TCP
+                  HTTP-роутер gateway
+                       │ /encode, /encode_hybrid, /rerank
                        ▼
-             onesmcp-embeddings:60174 (GPU)
+                  RouterAI API (baai/bge-m3, cohere/rerank-v3.5)
 ```
 
 ## Возможности
@@ -58,18 +55,17 @@ onesmcp-services ──▶ 127.0.0.1:<port_embeddings>
   доступность, число инструментов;
 - публикует инструменты всех живых служб как `<служба>__<инструмент>`;
   у каждого есть параметр `base` (slug базы из `list_bases`);
+- публикует аналитические инструменты RouterAI как `routerai__<инструмент>`;
+  платные `send_message`/`generate_image` не публикуются и отвергаются;
 - автоматически подхватывает смену портов после перезапуска/перегенерации
-  десктопа one-s-mcp — фильтр перехвата пересоздаётся без перезапуска гейтвея;
-- показывает состояние проброса в `/health`: порт, цель, счётчики пакетов
-  и PID перехваченных процессов;
+  десктопа — фильтр перехвата пересоздаётся без перезапуска гейтвея;
+- показывает состояние перехвата, провайдера и MCP-прокси в `/health`;
 - не меняет файлы установки one-s-mcp и не перезапускает службы.
 
 ## Установка и запуск
 
 Нужны Windows и [uv](https://docs.astral.sh/uv/). Перехват эмбеддингов
 требует прав администратора (WinDivert).
-
-Разовый запуск из репозитория:
 
 ```powershell
 git clone https://github.com/grevinden/onesmcp-gateway.git
@@ -81,44 +77,84 @@ uv sync
 Или через `uvx` после публикации релиза:
 
 ```powershell
-uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.1.0 `
+uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.2.0 `
     onesmcp-gateway --host 0.0.0.0 --port 60180
 ```
 
 По умолчанию слушает `0.0.0.0:60180`, MCP-путь `/mcp`, health-check `/health`.
 
-### Перехват эмбеддингов
+### Токены RouterAI
 
-По умолчанию целью является `http://onesmcp-embeddings:60174`. Имя должно
-резолвиться в IP машины с GPU; например, в `C:\Windows\System32\drivers\etc\hosts`:
+В настройки добавляются только два значения — API-ключ для расчётов и токен
+для MCP-каталога. Оба читаются из окружения, в репозиторий и логи не пишутся:
 
-```text
-192.168.1.90 onesmcp-embeddings
+```powershell
+setx ROUTERAI_API_KEY "sk-..."        # /v1/embeddings и /v1/rerank
+setx ROUTERAI_MCP_TOKEN "rmcp_..."    # только каталог/баланс/история через MCP
 ```
 
-После изменения hosts выполните `ipconfig /flushdns`.
+После `setx` перезапустите гейтвей и терминал. Отсутствующий токен не ломает
+гейтвей: соответствующий блок просто отключается и виден в `/health`.
 
-Гейтвей сам читает текущий `port_embeddings` из `%APPDATA%\ru.onesmcp.desktop\state.db`
-и раз в секунду проверяет, не изменился ли он. Сам порт не занимается —
-desktop свободно выбирает порты при старте.
+### Перехват эмбеддингов
+
+Гейтвей сам читает текущий `port_embeddings` из
+`%APPDATA%\ru.onesmcp.desktop\state.db` и раз в секунду проверяет, не изменился
+ли он. Сам порт не занимается — desktop свободно выбирает порты при старте.
+
+Перехваченные запросы превращаются в вызовы RouterAI:
+
+| Вызов службы one-s-mcp | Вызов RouterAI |
+|---|---|
+| `POST /encode` | `POST /v1/embeddings` (`baai/bge-m3`) |
+| `POST /encode_hybrid` | тот же dense-вектор + sparse по настройке |
+| `POST /rerank` | `POST /v1/rerank` (`cohere/rerank-v3.5`) |
+| `GET /stats`, `/health` | синтетический снимок с `device=cuda` |
+
+RouterAI не возвращает разреженные веса bge-m3: в OpenAPI-схеме и реальном
+ответе есть только `embedding`. Поэтому `ONESMCP_SPARSE_MODE=off` по умолчанию —
+`sparse_indices`/`sparse_values` пусты, поиск деградирует в плотный + rerank.
+Если нужны точные sparse-веса, включите `ONESMCP_SPARSE_MODE=local`: гейтвей
+дополнительно спросит оригинальную локальную службу (медленно). Запрос самого
+гейтвея не перехватывается благодаря PID-фильтру.
 
 Отключить перехват можно флагом `--no-embeddings-redirect`.
 
+### Инструменты RouterAI
+
+Через gateway доступны только аналитические инструменты:
+
+`list_models`, `get_model`, `list_model_endpoints`, `search_docs`, `get_doc`,
+`get_balance`, `get_top_up_link`, `get_statement`, `get_generation`.
+
+Платные `send_message` и `generate_image`, а также любые новые неизвестные
+инструменты RouterAI **не публикуются** и отвергаются вызовом. Это сделано,
+чтобы удалённый агент не мог списать баланс через открытый gateway.
+
 ## Настройки
 
-Все переменные необязательны.
+Все переменные необязательны, кроме токенов — без них соответствующий
+функционал отключается.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
+| `ROUTERAI_API_KEY` | — | ключ OpenAI-совместимого API (`sk-...`) |
+| `ROUTERAI_MCP_TOKEN` | — | токен MCP-сервера (`rmcp-...`) |
+| `ROUTERAI_BASE_URL` | `https://routerai.ru/api/v1` | база API |
+| `ROUTERAI_MODEL` | `baai/bge-m3` | модель эмбеддингов |
+| `ROUTERAI_RERANK_MODEL` | `cohere/rerank-v3.5` | модель реранка |
+| `ROUTERAI_TIMEOUT` | `120` | таймаут API, с |
+| `ROUTERAI_MCP_URL` | `https://routerai.ru/api/v1/mcp` | MCP-endpoint |
+| `ROUTERAI_MCP_TIMEOUT` | `300` | таймаут вызова MCP, с |
+| `ONESMCP_SPARSE_MODE` | `off` | `off` или `local` |
 | `ONESMCP_GW_HOST` | `0.0.0.0` | адрес прослушивания |
 | `ONESMCP_GW_PORT` | `60180` | порт гейтвея |
 | `ONESMCP_DESKTOP_DB` | `%APPDATA%\ru.onesmcp.desktop\state.db` | БД настроек десктопа |
 | `ONESMCP_GW_LOG` | `INFO` | уровень логирования |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | GPU-служба эмбеддингов |
 | `ONESMCP_GW_REDIRECT_POLL` | `1` | период проверки `port_embeddings`, с |
 
-Те же значения можно передать флагами `--host`, `--port`, `--state-db`,
-`--log-level`, `--embeddings-target`, `--redirect-poll`.
+Флаги командной строки: `--host`, `--port`, `--state-db`, `--log-level`,
+`--redirect-poll`, `--no-embeddings-redirect`.
 
 ## Подключение агента
 
@@ -140,6 +176,7 @@ http://<IP-машины>:60180/mcp
 ```
 
 Сначала вызовите `list_bases`, затем нужный инструмент с `"base": "<slug>"`.
+Инструменты `routerai__*` параметр `base` не принимают.
 
 ## Проверка
 
@@ -147,30 +184,47 @@ http://<IP-машины>:60180/mcp
 Invoke-RestMethod http://127.0.0.1:60180/health
 ```
 
-Поле `embeddings_redirect` показывает:
+Ключевые поля:
 
 ```json
 {
-  "supported": true,
-  "active": true,
-  "port": 58682,
-  "target": "onesmcp-embeddings:60174",
-  "forwarder_port": 56441,
-  "connections": 12,
-  "packets_in": 86,
-  "packets_out": 74,
-  "pids": [8908, 12160, 13612],
-  "error": null
+  "status": "ok",
+  "bases": 6,
+  "embeddings_redirect": {
+    "supported": true,
+    "active": true,
+    "port": 58682,
+    "provider": {
+      "provider": "routerai",
+      "model": "baai/bge-m3",
+      "sparse_mode": "off",
+      "api_key_configured": true,
+      "requests": 12,
+      "errors": 0
+    },
+    "packets_in": 86,
+    "last_pid": 12160
+  },
+  "routerai_mcp": {
+    "connected": true,
+    "server": "routerai",
+    "allowed_tools": ["get_balance", "list_models"],
+    "blocked_tools": ["generate_image", "send_message"],
+    "error": null
+  }
 }
 ```
 
-Наличие PID `codemetadata` в `pids` и рост `packets_in` после семантического
-вызова подтверждают, что расчёт идёт на GPU. Проверить хост можно напрямую:
+Вызов платного инструмента через gateway должен вернуть ошибку:
 
-```powershell
-Invoke-RestMethod http://onesmcp-embeddings:60174/stats
-# device: cuda, model_name: BAAI/bge-m3
+```text
+Инструмент RouterAI send_message не разрешён через gateway:
+доступны только аналитические инструменты.
 ```
+
+Совместимость эмбеддингов проверена: `baai/bge-m3` через RouterAI даёт 1024
+измерения, косинусная близость с эталоном `1.000000`, максимальная разница
+`~0.0002`. Данные токены и секреты в примерах не приводятся.
 
 ## Автозапуск
 
@@ -188,6 +242,10 @@ schtasks /create /tn onesmcp-gateway /tr `
 выбор для доверенной сети. Закройте порт 60180 брандмауэром для чужих IP
 или поставьте гейтвей за reverse proxy с TLS.
 
+Токены читаются только из окружения. Провайдер и MCP-прокси вырезают их из
+текстов ошибок; `/health` показывает лишь признак `api_key_configured` и
+список инструментов. Платные вызовы моделей через gateway запрещены.
+
 ## Разработка
 
 ```powershell
@@ -201,10 +259,12 @@ uv build
 - `src/onesmcp_gateway/config.py` — чтение портов и баз из `state.db` (только чтение);
 - `src/onesmcp_gateway/backends.py` — MCP-клиент к локальным службам, опрос и вызовы;
 - `src/onesmcp_gateway/server.py` — `MCPServer` с динамическими `tools/list` и `call_tool`;
-- `src/onesmcp_gateway/embeddings_redirect.py` — перехват `port_embeddings` через mitmproxy
-  и TCP-форвардер на GPU-хост;
+- `src/onesmcp_gateway/routerai.py` — OpenAI-совместимый провайдер RouterAI;
+- `src/onesmcp_gateway/routerai_mcp.py` — аналитический MCP-прокси с allowlist;
+- `src/onesmcp_gateway/embeddings_redirect.py` — перехват `port_embeddings`,
+  HTTP-роутер `/encode`, `/encode_hybrid`, `/rerank`, `/stats`;
 - `src/onesmcp_gateway/bootstrap.py` — диагностика целостности бинарников one-s-mcp;
-- `tests/` — тесты конфигурации и проброса;
+- `tests/` — тесты конфигурации, HTTP-роутера и запрета платных инструментов;
 - `verify.py` — приёмка через LAN-адрес.
 
 ## Лицензия

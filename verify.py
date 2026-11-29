@@ -47,6 +47,11 @@ print("initialize:", json.dumps(init.get("result", init), ensure_ascii=False)[:1
 tools = rpc("tools/list")["result"]["tools"]
 print(f"tools/list: {len(tools)} инструментов")
 print("  первые:", [t["name"] for t in tools[:5]])
+routerai_tools = [t["name"] for t in tools if t["name"].startswith("routerai__")]
+print("  routerai__:", routerai_tools)
+print("  платные через gateway:", [
+    n for n in routerai_tools if "send_message" in n or "generate_image" in n
+])
 bases_tool = next(t for t in tools if t["name"] == "list_bases")
 print("  base-параметр у инструментов:", [
     t["name"] for t in tools[:8] if "base" in t.get("inputSchema", {}).get("properties", {})
@@ -74,3 +79,10 @@ bad = rpc(
     {"name": "standards__list_groups", "arguments": {"base": "net-akt"}},
 )["result"]
 print("неизвестная база:", text(bad)[:200])
+
+# Платный вызов модели через gateway должен отвергаться, даже если его имя знает агент.
+blocked = rpc(
+    "tools/call",
+    {"name": "routerai__send_message", "arguments": {"model": "test", "messages": []}},
+)["result"]
+print("платный вызов запрещён:", text(blocked)[:200])

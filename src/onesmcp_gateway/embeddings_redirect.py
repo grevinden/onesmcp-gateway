@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Прозрачный проброс локального порта эмбеддингов на GPU-хост.
+"""Перехват порта эмбеддингов one-s-mcp и маршрутизация на RouterAI.
 
 Супервизор one-s-mcp выставляет службам
 ``ONESMCP_EMBEDDINGS_URL=http://127.0.0.1:<port_embeddings>`` и перезаписывает
@@ -8,24 +8,39 @@
 mitmproxy как библиотека (WinDivert/PyDivert, ``Redirect``, ``ClientServerMap``),
 без запуска самого mitmproxy.
 
+Перехваченный HTTP-трафик разбирается и превращается в вызовы OpenAI-совместимого
+API RouterAI:
+
+* ``/encode`` → ``POST /v1/embeddings``;
+* ``/encode_hybrid`` → тот же dense-вектор, sparse-части по умолчанию пусты;
+* ``/rerank`` → ``POST /v1/rerank``;
+* ``/stats`` → синтетический снимок с признаком ускоренного расчёта.
+
 Порт берётся из ``state.db`` и перечитывается автоматически: если desktop
 перегенерирует порты, фильтр WinDivert пересоздаётся без перезапуска гейтвея.
 """
 from __future__ import annotations
 
+import gzip
+import json
 import logging
 import os
-import select
-import socket
 import sqlite3
 import sys
 import threading
-import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from .routerai import ProviderError, RouterAIProvider
 
 logger = logging.getLogger(__name__)
 
+# Оставлен для совместимости импортов старой конфигурации; цель теперь задаётся
+# переменными ROUTERAI_* и в маршрутизации не участвует.
 DEFAULT_TARGET = "http://onesmcp-embeddings:60174"
 
 
@@ -51,69 +66,218 @@ def parse_target(url: str) -> tuple[str, int]:
     return host, port
 
 
-class _Forwarder:
-    """Минимальный TCP-форвардер с слушателем на эфемерном порту.
+class _EmbeddingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
-    Слушатель НЕ занимает port_embeddings: WinDivert меняет адрес назначения
-    только уже идущих пакетов, поэтому desktop свободно выбирает свои порты.
-    """
-
-    def __init__(self, target: tuple[str, int]) -> None:
-        self.target = target
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind(("0.0.0.0", 0))
-        self.listener.listen(64)
-        self.port = self.listener.getsockname()[1]
-        self.stop = threading.Event()
-        self.thread = threading.Thread(
-            target=self._accept_loop, name="embeddings-forwarder", daemon=True
-        )
-        self.connections = 0
+    def __init__(
+        self,
+        address: tuple[str, int],
+        provider: RouterAIProvider,
+        local_port: Callable[[], int | None],
+    ) -> None:
+        super().__init__(address, _EmbeddingHandler)
+        self.provider = provider
+        self.local_port = local_port
+        self.requests = 0
+        self.provider_calls = 0
+        self.errors = 0
         self.last_error: str | None = None
 
-    def start(self) -> None:
-        self.thread.start()
 
-    def _accept_loop(self) -> None:
-        self.listener.settimeout(1)
-        while not self.stop.is_set():
-            try:
-                conn, _ = self.listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            self.connections += 1
-            threading.Thread(
-                target=self._pump, args=(conn,), daemon=True
-            ).start()
+class _EmbeddingHandler(BaseHTTPRequestHandler):
+    """HTTP-часть подменённого адреса: говорит протоколом службы эмбеддингов."""
 
-    def _pump(self, conn: socket.socket) -> None:
-        upstream: socket.socket | None = None
-        try:
-            upstream = socket.create_connection(self.target, timeout=10)
-            socks = [conn, upstream]
-            while not self.stop.is_set():
-                readable, _, errored = select.select(socks, [], socks, 1)
-                if errored or not readable:
+    protocol_version = "HTTP/1.1"
+    server_version = "onesmcp-gateway/0.2"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+        logger.debug("embeddings http: " + fmt, *args)
+
+    def _read_body(self) -> dict[str, Any]:
+        encoding = self.headers.get("Content-Encoding", "").strip().lower()
+        transfer = self.headers.get("Transfer-Encoding", "").strip().lower()
+        if "chunked" in transfer:
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline().strip()
+                size = int(line.split(b";", 1)[0], 16)
+                if size == 0:
+                    self.rfile.readline()
                     break
-                for sock in readable:
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        return
-                    (upstream if sock is conn else conn).sendall(chunk)
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = repr(exc)
-            logger.warning("проброс эмбеддингов -> %s:%d: %s", *self.target, exc)
-        finally:
-            conn.close()
-            if upstream is not None:
-                upstream.close()
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            raw = b"".join(chunks)
+        else:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                raise ProviderError("неверный Content-Length", code="bad_request") from None
+            raw = self.rfile.read(length) if length else b""
+        if encoding == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except OSError as exc:
+                raise ProviderError(
+                    f"сжатое тело не разжалось: {exc}", code="bad_request"
+                ) from None
+        try:
+            obj = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ProviderError(f"плохой JSON-запрос: {exc}", code="bad_request") from None
+        if not isinstance(obj, dict):
+            raise ProviderError("плохой JSON-запрос", code="bad_request")
+        return obj
 
-    def close(self) -> None:
-        self.stop.set()
-        self.listener.close()
+    @staticmethod
+    def _texts(obj: dict[str, Any]) -> list[str]:
+        texts = obj.get("texts")
+        if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+            raise ProviderError("плохой JSON-запрос: texts", code="bad_request")
+        return texts
+
+    def _send(self, payload: dict[str, Any], status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path in {"/stats", "/health"}:
+            self._send(self.server.provider.stats())
+        else:
+            self._send({"error": "не найдено"}, 404)
+
+    def _local_sparse(
+        self, texts: list[str], batch_size: int, bulk: bool
+    ) -> list[tuple[list[int], list[float]]]:
+        """Точные sparse-веса от оригинальной локальной службы (медленно)."""
+        port = self.server.local_port()
+        if port is None:
+            raise ProviderError(
+                "локальная служба эмбеддингов недоступна",
+                code="local_embeddings_unavailable",
+            )
+        body = json.dumps(
+            {"texts": texts, "batch_size": batch_size, "bulk": bulk}
+        ).encode("utf-8")
+        request = Request(
+            f"http://127.0.0.1:{port}/encode_hybrid",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        # Исходящий пакет нашего же процесса не перехватывается (см. PID-фильтр).
+        timeout = 3600 if bulk else self.server.provider.config.timeout
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
+            raise ProviderError(
+                f"локальная служба sparse-весов: {exc}",
+                code="local_embeddings_failed",
+            ) from None
+        vectors = result.get("vectors")
+        if not isinstance(vectors, list) or len(vectors) != len(texts):
+            raise ProviderError(
+                "локальная служба вернула неверное число sparse-векторов",
+                code="local_embeddings_failed",
+            )
+        return [
+            (vector.get("sparse_indices") or [], vector.get("sparse_values") or [])
+            for vector in vectors
+            if isinstance(vector, dict)
+        ]
+
+    @staticmethod
+    def _rerank_group(obj: dict[str, Any]) -> tuple[str, list[tuple[Any, str]]]:
+        query = obj.get("query")
+        candidates = obj.get("candidates")
+        if not isinstance(query, str) or not isinstance(candidates, list):
+            raise ProviderError("плохой JSON-запрос: rerank", code="bad_request")
+        pairs: list[tuple[Any, str]] = []
+        for item in candidates:
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) != 2
+                or not isinstance(item[1], str)
+            ):
+                raise ProviderError("плохой JSON-запрос: rerank", code="bad_request")
+            pairs.append((item[0], item[1]))
+        return query, pairs
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        server = self.server
+        server.requests += 1
+        try:
+            obj = self._read_body()
+            if path == "/encode":
+                vectors = server.provider.embeddings(self._texts(obj))
+                server.provider_calls += 1
+                self._send({"vectors": vectors})
+                return
+
+            if path == "/encode_hybrid":
+                texts = self._texts(obj)
+                dense = server.provider.embeddings(texts)
+                server.provider_calls += 1
+                sparse: list[tuple[list[int], list[float]]] | None = None
+                if server.provider.config.sparse_mode == "local":
+                    batch_size = obj.get("batch_size", 64)
+                    if not isinstance(batch_size, int) or isinstance(batch_size, bool):
+                        batch_size = 64
+                    sparse = self._local_sparse(
+                        texts, batch_size, bool(obj.get("bulk", True))
+                    )
+                vectors = []
+                for index, vector in enumerate(dense):
+                    ids, values = sparse[index] if sparse else ([], [])
+                    vectors.append(
+                        {
+                            "dense": vector,
+                            "sparse_indices": ids,
+                            "sparse_values": values,
+                        }
+                    )
+                self._send({"vectors": vectors})
+                return
+
+            if path == "/rerank":
+                if "groups" in obj:
+                    raw_groups = obj.get("groups")
+                    if not isinstance(raw_groups, list):
+                        raise ProviderError("плохой JSON-запрос: groups", code="bad_request")
+                    groups = [self._rerank_group(group) for group in raw_groups]
+                    scores = server.provider.rerank(groups)
+                    server.provider_calls += len(groups)
+                    self._send({"scores": scores, "available": True})
+                else:
+                    groups = [self._rerank_group(obj)]
+                    scores = server.provider.rerank(groups)
+                    server.provider_calls += 1
+                    self._send(
+                        {
+                            "scores": scores[0] if scores else {},
+                            "available": True,
+                        }
+                    )
+                return
+
+            self._send({"error": "не найдено"}, 404)
+        except ProviderError as exc:
+            server.errors += 1
+            server.last_error = str(exc)
+            status = 400 if exc.code == "bad_request" else 503
+            self._send({"error": str(exc), "code": exc.code}, status)
+        except Exception as exc:  # noqa: BLE001
+            server.errors += 1
+            server.last_error = repr(exc)
+            logger.exception("ошибка обработки запроса эмбеддингов")
+            self._send({"error": repr(exc), "code": "gateway_error"}, 500)
 
 
 if sys.platform == "win32":
@@ -127,6 +291,9 @@ if sys.platform == "win32":
         подменяет только dst — для loopback это не работает. Здесь дополнительно
         подменяется src на реальный локальный IP и пакет уходит в OUTBOUND;
         ответ возвращается к 127.0.0.1:<порт эмбеддингов>.
+
+        Пакеты самого gateway (локальный запрос sparse-весов) проходят без
+        подмены: иначе он попал бы в собственный перехват.
         """
 
         def __init__(self, embeddings_port: int, proxy_port: int) -> None:
@@ -142,6 +309,7 @@ if sys.platform == "win32":
             self.connections_table = TcpConnectionTable()
             self.packets_in = 0
             self.packets_out = 0
+            self.own_packets = 0
             self.pids: set[int] = set()
             self.last_pid: int | None = None
 
@@ -155,7 +323,6 @@ if sys.platform == "win32":
             self.response.shutdown()
 
         def redirect_request(self, packet) -> None:  # type: ignore[no-untyped-def]
-            self.packets_in += 1
             original = (packet.src_addr, packet.src_port)
             if original not in self.connections_table:
                 self.connections_table.refresh()
@@ -163,6 +330,12 @@ if sys.platform == "win32":
             if pid:
                 self.pids.add(pid)
                 self.last_pid = pid
+            if pid == os.getpid():
+                # Наш собственный запрос к локальной службе sparse-весов.
+                self.own_packets += 1
+                self.response.windivert.send(packet, recalculate_checksum=False)
+                return
+            self.packets_in += 1
             client = (self.ipv4_address, packet.src_port)
             self.client_server_map[client] = (packet.dst_addr, packet.dst_port)
             packet.src_addr = self.ipv4_address
@@ -188,19 +361,18 @@ if sys.platform == "win32":
 
 
 class EmbeddingsRedirect:
-    """Следит за port_embeddings и направляет его на GPU-хост."""
+    """Следит за port_embeddings и отдаёт его запросы провайдеру RouterAI."""
 
     def __init__(
         self,
         state_db: Path,
-        target: str = DEFAULT_TARGET,
+        provider: RouterAIProvider,
         poll_interval: float = 1.0,
     ) -> None:
         self.state_db = Path(state_db)
-        self.target_url = target
-        self.target = parse_target(target)
+        self.provider = provider
         self.poll_interval = poll_interval
-        self._forwarder: _Forwarder | None = None
+        self._router: _EmbeddingHTTPServer | None = None
         self._proxy: object | None = None
         self._port: int | None = None
         self._stop = threading.Event()
@@ -212,19 +384,29 @@ class EmbeddingsRedirect:
 
     def start(self) -> "EmbeddingsRedirect":
         if sys.platform != "win32":
-            logger.warning(
-                "проброс эмбеддингов доступен только на Windows; "
-                "на другой ОС задайте адрес GPU-службы в конфигурации приложения"
-            )
+            self.error = "перехват доступен только на Windows"
+            logger.warning(self.error)
             return self
-        self._forwarder = _Forwarder(self.target)
-        self._forwarder.start()
+        if not self.provider.config.configured:
+            self.error = "не задан ROUTERAI_API_KEY — перехват не включён"
+            logger.warning(self.error)
+            return self
+        self._router = _EmbeddingHTTPServer(
+            ("0.0.0.0", 0),
+            self.provider,
+            local_port=lambda: self._port,
+        )
+        threading.Thread(
+            target=self._router.serve_forever,
+            name="embeddings-router-http",
+            daemon=True,
+        ).start()
         self._thread.start()
         logger.info(
-            "проброс эмбеддингов запущен: state.db=%s, цель=%s:%d, forwarder=%d",
+            "перехват эмбеддингов запущен: state.db=%s, провайдер=%s, HTTP=%d",
             self.state_db,
-            *self.target,
-            self._forwarder.port,
+            self.provider.name,
+            self._router.server_address[1],
         )
         return self
 
@@ -237,13 +419,13 @@ class EmbeddingsRedirect:
 
     def _apply(self, port: int) -> None:
         with self._lock:
-            assert self._forwarder is not None
+            assert self._router is not None
             if self._proxy is not None:
                 self._proxy.shutdown()  # type: ignore[attr-defined]
                 self._proxy = None
             self._port = None
             try:
-                proxy = _LoopbackProxy(port, self._forwarder.port)
+                proxy = _LoopbackProxy(port, self._router.server_address[1])
                 proxy.start()
             except Exception as exc:  # noqa: BLE001
                 self.error = repr(exc)
@@ -252,32 +434,44 @@ class EmbeddingsRedirect:
                 self._proxy = proxy
                 self._port = port
                 self.error = None
-                logger.info(
-                    "эмбеддинги: 127.0.0.1:%d -> %s:%d",
-                    port,
-                    *self.target,
-                )
+                logger.info("эмбеддинги: 127.0.0.1:%d -> RouterAI", port)
 
     def status(self) -> dict[str, object]:
         proxy = self._proxy
-        forwarder = self._forwarder
-        return {
+        router = self._router
+        report: dict[str, object] = {
             "supported": sys.platform == "win32",
             "active": proxy is not None,
             "port": self._port,
-            "target": f"{self.target[0]}:{self.target[1]}",
-            "forwarder_port": forwarder.port if forwarder else None,
-            "connections": forwarder.connections if forwarder else 0,
-            "packets_in": getattr(proxy, "packets_in", 0) if proxy else 0,
-            "packets_out": getattr(proxy, "packets_out", 0) if proxy else 0,
-            "last_pid": getattr(proxy, "last_pid", None) if proxy else None,
-            "pids": sorted(getattr(proxy, "pids", ())) if proxy else [],
+            "provider": self.provider.status(),
             "error": self.error,
         }
+        if router is not None:
+            report.update(
+                {
+                    "http_port": router.server_address[1],
+                    "requests": router.requests,
+                    "provider_calls": router.provider_calls,
+                    "errors": router.errors,
+                    "last_error": router.last_error,
+                }
+            )
+        if proxy is not None:
+            report.update(
+                {
+                    "packets_in": proxy.packets_in,  # type: ignore[attr-defined]
+                    "packets_out": proxy.packets_out,  # type: ignore[attr-defined]
+                    "own_packets": proxy.own_packets,  # type: ignore[attr-defined]
+                    "last_pid": proxy.last_pid,  # type: ignore[attr-defined]
+                    "pids": sorted(proxy.pids),  # type: ignore[attr-defined]
+                }
+            )
+        return report
 
     def close(self) -> None:
         self._stop.set()
         if self._proxy is not None:
             self._proxy.shutdown()  # type: ignore[attr-defined]
-        if self._forwarder is not None:
-            self._forwarder.close()
+        if self._router is not None:
+            self._router.shutdown()
+            self._router.server_close()

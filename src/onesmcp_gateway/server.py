@@ -13,12 +13,12 @@ MCP-входы /<slug>/<служба>/mcp и публикует:
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -34,11 +34,14 @@ from .backends import (
     refresh_all,
 )
 from .config import BaseInfo, default_state_db, read_desktop
-from .embeddings_redirect import DEFAULT_TARGET, EmbeddingsRedirect
+from .embeddings_redirect import EmbeddingsRedirect
+from .routerai import ProviderError, RouterAIConfig, RouterAIProvider
+from .routerai_mcp import RouterAIMCPProxy
 
 logger = logging.getLogger(__name__)
 
 SEPARATOR = "__"
+ROUTERAI_PREFIX = "routerai" + SEPARATOR
 LIST_BASES = "list_bases"
 BASE_PARAM = "base"
 BASE_DESCRIPTION = (
@@ -51,7 +54,9 @@ INSTRUCTIONS = (
     "которые отдаёт каждая служба. Остальные инструменты названы "
     "<служба>__<инструмент> и принимают параметр base — slug базы из list_bases; "
     "без него используется активная база. Порты служб и перечень баз читаются "
-    "из настроек десктопа при запуске гейтвея."
+    "из настроек десктопа при запуске гейтвея. Инструменты routerai__* дают "
+    "только каталог моделей, баланс и историю: вызовы платных моделей через "
+    "гейтвей запрещены."
 )
 
 
@@ -64,17 +69,34 @@ def _error(message: str) -> CallToolResult:
 class GatewayServer(MCPServer):
     """MCPServer с динамическим перечнем инструментов и маршрутизацией по базам."""
 
-    def __init__(self, state_db: Path) -> None:
-        super().__init__(
-            name="one-s-mcp-gateway",
-            version=__version__,
-            instructions=INSTRUCTIONS,
-        )
+    def __init__(
+        self,
+        state_db: Path,
+        provider: RouterAIProvider | None = None,
+        routerai_mcp: RouterAIMCPProxy | None = None,
+    ) -> None:
+        # Атрибуты должны существовать до super(): lifespan вызывается фреймворком
+        # при старте приложения и может обратиться к ним сразу.
         self.state_db = state_db
         self.bases: list[BaseInfo] = []
         self.active_slug: str | None = None
         self.services: dict[str, ServiceState] = {}
         self.embeddings_redirect: EmbeddingsRedirect | None = None
+        self.routerai = routerai_mcp or RouterAIMCPProxy.from_env()
+        self._provider = provider or RouterAIProvider(RouterAIConfig.from_env())
+        super().__init__(
+            name="one-s-mcp-gateway",
+            version=__version__,
+            instructions=INSTRUCTIONS,
+            lifespan=self._lifespan,
+        )
+
+    @asynccontextmanager
+    async def _lifespan(self, server: Any) -> AsyncIterator[None]:  # noqa: ARG002
+        """Подготовить состояние и держать MCP-сессию RouterAI открытой."""
+        await self.initialize_state()
+        async with self.routerai.connect():
+            yield None
 
     def _reload_state(self) -> None:
         """Перечитать state.db: порты, базы, активная база."""
@@ -185,6 +207,22 @@ class GatewayServer(MCPServer):
                         icons=source.icons,
                     )
                 )
+        for source in self.routerai.tools:
+            description = source.description or ""
+            tools.append(
+                Tool(
+                    name=f"{ROUTERAI_PREFIX}{source.name}",
+                    title=source.title or f"RouterAI: {source.name}",
+                    description=(
+                        f"{description}\n\n"
+                        "Только чтение: вызовы платных моделей через gateway запрещены."
+                    ).strip(),
+                    input_schema=source.input_schema or {"type": "object"},
+                    output_schema=source.output_schema,
+                    annotations=source.annotations,
+                    icons=source.icons,
+                )
+            )
         return tools
 
     async def call_tool(
@@ -192,6 +230,15 @@ class GatewayServer(MCPServer):
     ) -> CallToolResult:
         """Выполнить инструмент: либо отчёт о базах, либо прокси на службу."""
         arguments = dict(arguments or {})
+        if name.startswith(ROUTERAI_PREFIX):
+            tool_name = name[len(ROUTERAI_PREFIX) :]
+            try:
+                return await self.routerai.call(tool_name, arguments)
+            except ProviderError as exc:
+                return _error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("ошибка вызова RouterAI %s", tool_name)
+                return _error(f"Ошибка RouterAI {tool_name}: {exc!r}")
         if name == LIST_BASES:
             await self.refresh_state()
             return CallToolResult(
@@ -263,11 +310,6 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--log-level", default=os.environ.get("ONESMCP_GW_LOG", "INFO"))
     parser.add_argument(
-        "--embeddings-target",
-        default=os.environ.get("ONESMCP_EMBEDDINGS_TARGET", DEFAULT_TARGET),
-        help="адрес GPU-службы эмбеддингов (по умолчанию %(default)s)",
-    )
-    parser.add_argument(
         "--redirect-poll",
         type=float,
         default=float(os.environ.get("ONESMCP_GW_REDIRECT_POLL", "1")),
@@ -288,9 +330,12 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
 
+    provider = RouterAIProvider(RouterAIConfig.from_env())
+    routerai_mcp = RouterAIMCPProxy.from_env()
+
     # Перехватываем текущий port_embeddings и следим за его сменой.
     redirect = EmbeddingsRedirect(
-        args.state_db, target=args.embeddings_target, poll_interval=args.redirect_poll
+        args.state_db, provider=provider, poll_interval=args.redirect_poll
     )
     if not args.no_embeddings_redirect:
         try:
@@ -299,9 +344,10 @@ def main(argv: list[str] | None = None) -> None:
             logger.warning("проброс эмбеддингов не запущен: %s", exc)
             redirect.error = repr(exc)
 
-    gateway = GatewayServer(args.state_db)
+    gateway = GatewayServer(
+        args.state_db, provider=provider, routerai_mcp=routerai_mcp
+    )
     gateway.embeddings_redirect = redirect
-    asyncio.run(gateway.initialize_state())
 
     @gateway.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> JSONResponse:  # noqa: ARG001
@@ -314,6 +360,7 @@ def main(argv: list[str] | None = None) -> None:
                     for name, svc in gateway.services.items()
                 },
                 "embeddings_redirect": redirect.status(),
+                "routerai_mcp": routerai_mcp.status(),
             }
         )
 
