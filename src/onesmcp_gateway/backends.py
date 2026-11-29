@@ -42,11 +42,15 @@ async def check_base(service: ServiceState, slug: str | None) -> bool:
     """Ответить, жив ли MCP-вход службы для этой базы."""
     url = service.url(slug)
     try:
-        async with streamable_http_client(url) as (reader, writer):
-            async with ClientSession(reader, writer, read_timeout_seconds=CONNECT_TIMEOUT) as session:
-                await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
+        async with (
+            streamable_http_client(url) as (reader, writer),
+            ClientSession(
+                reader, writer, read_timeout_seconds=CONNECT_TIMEOUT
+            ) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — недоступен любой транспорт, детали в debug
         logger.debug("недоступен %s: %s", url, exc)
         return False
 
@@ -61,12 +65,16 @@ async def refresh_service(service: ServiceState, slugs: list[str]) -> None:
         return
 
     try:
-        async with streamable_http_client(service.url(None)) as (reader, writer):
-            async with ClientSession(reader, writer, read_timeout_seconds=CONNECT_TIMEOUT) as session:
-                await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
-                result = await asyncio.wait_for(session.list_tools(), CONNECT_TIMEOUT)
-                service.tools = list(result.tools)
-    except Exception as exc:
+        async with (
+            streamable_http_client(service.url(None)) as (reader, writer),
+            ClientSession(
+                reader, writer, read_timeout_seconds=CONNECT_TIMEOUT
+            ) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
+            result = await asyncio.wait_for(session.list_tools(), CONNECT_TIMEOUT)
+            service.tools = list(result.tools)
+    except Exception as exc:  # noqa: BLE001 — служба жива, но каталог мог нечитаться
         logger.warning("не удалось прочитать инструменты %s: %s", service.name, exc)
         service.tools = []
 
@@ -87,9 +95,11 @@ async def call_tool(
     url: str, name: str, arguments: dict[str, object]
 ) -> object:
     """Проксировать вызов инструмента на локальную службу."""
-    async with streamable_http_client(url) as (reader, writer):
-        async with ClientSession(reader, writer, read_timeout_seconds=CALL_TIMEOUT) as session:
-            await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
-            return await asyncio.wait_for(
-                session.call_tool(name, arguments), CALL_TIMEOUT
-            )
+    async with (
+        streamable_http_client(url) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=CALL_TIMEOUT) as session,
+    ):
+        await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
+        return await asyncio.wait_for(
+            session.call_tool(name, arguments), CALL_TIMEOUT
+        )

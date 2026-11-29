@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Провайдер вычислений RouterAI для протокола службы эмбеддингов one-s-mcp.
 
 RouterAI говорит на OpenAI-совместимом языке: ``POST /v1/embeddings`` отдаёт
@@ -19,8 +18,9 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 
 class ProviderError(RuntimeError):
@@ -41,7 +41,7 @@ class RouterAIConfig:
     sparse_mode: str = "local"
 
     @classmethod
-    def from_env(cls, **overrides: Any) -> "RouterAIConfig":
+    def from_env(cls, **overrides: Any) -> RouterAIConfig:
         values: dict[str, Any] = {
             "api_key": os.environ.get("ROUTERAI_API_KEY", "").strip(),
             "base_url": os.environ.get(

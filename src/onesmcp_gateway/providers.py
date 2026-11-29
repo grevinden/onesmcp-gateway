@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Выбор провайдера расчёта эмбеддингов по настройкам.
 
 Приоритет в режиме ``auto``:
@@ -19,8 +18,9 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 from .embeddings_redirect import DEFAULT_TARGET
 from .routerai import ProviderError, RouterAIConfig, RouterAIProvider
@@ -36,7 +36,7 @@ class LocalConfig:
     probe_timeout: float = PROBE_TIMEOUT
 
     @classmethod
-    def from_env(cls, target: str | None = None) -> "LocalConfig":
+    def from_env(cls, target: str | None = None) -> LocalConfig:
         base = (target or os.environ.get("ONESMCP_EMBEDDINGS_TARGET", "")).strip()
         return cls(
             base_url=(base or DEFAULT_TARGET).rstrip("/"),

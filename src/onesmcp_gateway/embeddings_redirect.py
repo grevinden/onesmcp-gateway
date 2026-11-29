@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Перехват порта эмбеддингов one-s-mcp и маршрутизация на RouterAI.
 
 Супервизор one-s-mcp выставляет службам
@@ -28,15 +27,21 @@ import os
 import sqlite3
 import sys
 import threading
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from .routerai import ProviderError
+from .routerai import ProviderError, RouterAIProvider
+
+if TYPE_CHECKING:
+    # Только для аннотаций: providers импортирует этот модуль, обратный
+    # рантайм-импорт замкнул бы цикл.
+    from .providers import LocalEmbeddingsProvider
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +79,7 @@ class _EmbeddingHTTPServer(ThreadingHTTPServer):
     def __init__(
         self,
         address: tuple[str, int],
-        provider: RouterAIProvider,
+        provider: RouterAIProvider | LocalEmbeddingsProvider,
         local_port: Callable[[], int | None],
     ) -> None:
         super().__init__(address, _EmbeddingHandler)
@@ -108,7 +113,7 @@ class _EmbeddingHTTPServer(ThreadingHTTPServer):
             else:
                 self.search_requests += 1
                 self.in_flight_search += 1
-            self.last_request_at = datetime.now(timezone.utc).isoformat()
+            self.last_request_at = datetime.now(UTC).isoformat()
             self.last_batch_texts = texts
 
     def finish_batch(self, *, bulk: bool) -> None:
@@ -134,7 +139,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "onesmcp-gateway/0.2"
 
-    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, fmt: str, *args: Any) -> None:
         logger.debug("embeddings http: " + fmt, *args)
 
     def _read_body(self) -> dict[str, Any]:
@@ -179,6 +184,18 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             raise ProviderError("плохой JSON-запрос: texts", code="bad_request")
         return texts
 
+    @staticmethod
+    def _bulk(obj: dict[str, Any]) -> bool:
+        """Поле bulk обязано быть булевым, как в оригинале (protocol.parse_encode).
+
+        Молчаливое ``bool(...)`` опасно: строка "false" стала бы True, и
+        поисковый запрос был бы засчитан как индексация.
+        """
+        bulk = obj.get("bulk", True)
+        if not isinstance(bulk, bool):
+            raise ProviderError("плохой JSON-запрос: bulk", code="bad_request")
+        return bulk
+
     def _send(self, payload: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -187,7 +204,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         path = urlsplit(self.path).path
         if path in {"/stats", "/health"}:
             stats = dict(self.server.provider.stats())
@@ -259,7 +276,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             pairs.append((item[0], item[1]))
         return query, pairs
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         path = urlsplit(self.path).path
         server = self.server
         server.note_arrival()
@@ -271,7 +288,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 texts = self._texts(obj)
                 # В original-схеме EncodeRequest.bulk по умолчанию true, но его
                 # можно явно выключить — тогда это поисковый вызов.
-                bulk = bool(obj.get("bulk", True))
+                bulk = self._bulk(obj)
                 server.note_batch(bulk=bulk, texts=len(texts))
                 noted = True
                 vectors = server.provider.embeddings(texts)
@@ -284,7 +301,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 batch_size = obj.get("batch_size", 64)
                 if not isinstance(batch_size, int) or isinstance(batch_size, bool):
                     batch_size = 64
-                bulk = bool(obj.get("bulk", True))
+                bulk = self._bulk(obj)
                 server.note_batch(bulk=bulk, texts=len(texts))
                 noted = True
 
@@ -343,7 +360,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             server.last_error = str(exc)
             status = 400 if exc.code == "bad_request" else 503
             self._send({"error": str(exc), "code": exc.code}, status)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             server.errors += 1
             server.last_error = repr(exc)
             logger.exception("ошибка обработки запроса эмбеддингов")
@@ -354,7 +371,11 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
 
 
 if sys.platform == "win32":
-    from mitmproxy.platform.windows import Redirect, TcpConnectionTable, TransparentProxy
+    from mitmproxy.platform.windows import (
+        Redirect,
+        TcpConnectionTable,
+        TransparentProxy,
+    )
     from pydivert.consts import Direction
 
     class _LoopbackProxy(TransparentProxy):  # type: ignore[misc,valid-type]
@@ -457,7 +478,7 @@ class EmbeddingsRedirect:
         )
         self.error: str | None = None
 
-    def start(self) -> "EmbeddingsRedirect":
+    def start(self) -> EmbeddingsRedirect:
         if sys.platform != "win32":
             self.error = "перехват доступен только на Windows"
             logger.warning(self.error)

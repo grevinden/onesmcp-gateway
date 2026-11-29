@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import default_state_db
-from .eventlog import EVENT_SOURCE, register_source, report
+from .eventlog import register_source, report
 
 SERVICE_NAME = "onesmcp-gateway"
 SERVICE_DISPLAY = "one-s-mcp Gateway"
@@ -172,7 +172,7 @@ if sys.platform == "win32":
             self.stop_event = threading.Event()
             self.child: subprocess.Popen[bytes] | None = None
 
-        def SvcDoRun(self) -> None:  # noqa: N802
+        def SvcDoRun(self) -> None:
             register_source()
             self.ReportServiceStatus(win32service.SERVICE_START_PENDING)
             report("служба one-s-mcp-gateway запускается", logging.INFO)
@@ -198,7 +198,7 @@ if sys.platform == "win32":
                 self.stop_event.wait(5)
             # STOPPED сообщает SCM сам ServiceFramework после возврата из SvcDoRun.
 
-        def SvcStop(self) -> None:  # noqa: N802
+        def SvcStop(self) -> None:
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
             report("остановка службы one-s-mcp-gateway", logging.INFO)
             self.stop_event.set()

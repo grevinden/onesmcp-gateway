@@ -16,9 +16,10 @@ import argparse
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -91,7 +92,7 @@ class GatewayServer(MCPServer):
         )
 
     @asynccontextmanager
-    async def _lifespan(self, server: Any) -> AsyncIterator[None]:  # noqa: ARG002
+    async def _lifespan(self, server: Any) -> AsyncIterator[None]:
         """Подготовить состояние и держать MCP-сессию RouterAI открытой."""
         await self.initialize_state()
         async with self.routerai.connect():
@@ -235,7 +236,7 @@ class GatewayServer(MCPServer):
                 return await self.routerai.call(tool_name, arguments)
             except ProviderError as exc:
                 return _error(str(exc))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.exception("ошибка вызова RouterAI %s", tool_name)
                 return _error(f"Ошибка RouterAI {tool_name}: {exc!r}")
         if name == LIST_BASES:
@@ -377,7 +378,7 @@ def main(argv: list[str] | None = None) -> None:
     gateway.embeddings_redirect = redirect
 
     @gateway.custom_route("/health", methods=["GET"])
-    async def health(request: Request) -> JSONResponse:  # noqa: ARG001
+    async def health(request: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "status": "ok",

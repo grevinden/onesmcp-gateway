@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import sqlite3
 import threading
 import urllib.error
@@ -20,7 +19,11 @@ from onesmcp_gateway.embeddings_redirect import (
     read_embeddings_port,
 )
 from onesmcp_gateway.providers import LocalEmbeddingsProvider, build_provider
-from onesmcp_gateway.routerai import RouterAIConfig, RouterAIProvider
+from onesmcp_gateway.routerai import (
+    ProviderError,
+    RouterAIConfig,
+    RouterAIProvider,
+)
 from onesmcp_gateway.routerai_mcp import RouterAIMCPConfig, RouterAIMCPProxy
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -162,6 +165,30 @@ def test_encode_bulk_flag_selects_search_counter():
         thread.join(timeout=5)
 
 
+def test_non_bool_bulk_rejected_like_original_service():
+    provider = FakeProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        try:
+            _post(port, "/encode", {"texts": ["abc"], "bulk": "false"})
+        except urllib.error.HTTPError as exc:
+            body = json.loads(exc.read().decode("utf-8"))
+            assert exc.code == 400
+            assert body["code"] == "bad_request"
+        else:
+            raise AssertionError("не-булев bulk обязан отвергаться, как в parse_encode")
+        assert server.bulk_requests == 0
+        assert server.search_requests == 0
+        assert server.errors == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_busy_with_shows_active_indexing_batch():
     class SlowProvider(FakeProvider):
         def __init__(self) -> None:
@@ -243,10 +270,10 @@ def test_bad_request_is_reported():
 
 def test_local_sparse_mode():
     class SparseHandler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(length)
             body = json.dumps(
@@ -316,20 +343,20 @@ def test_routerai_mcp_allows_only_readonly_tools():
         assert await proxy.call("get_balance", {}) == "ok:get_balance"
         try:
             await proxy.call("send_message", {"model": "gpt", "messages": []})
-        except Exception as exc:
-            assert exc.code == "tool_not_allowed"  # type: ignore[attr-defined]
+        except ProviderError as exc:
+            assert exc.code == "tool_not_allowed"
         else:
             raise AssertionError("платный вызов должен отвергаться")
         try:
             await proxy.call("generate_image", {"prompt": "x"})
-        except Exception as exc:
-            assert exc.code == "tool_not_allowed"  # type: ignore[attr-defined]
+        except ProviderError as exc:
+            assert exc.code == "tool_not_allowed"
         else:
             raise AssertionError("платный вызов должен отвергаться")
         try:
             await proxy.call("get_statement", {})
-        except Exception as exc:
-            assert exc.code == "tool_not_found"  # type: ignore[attr-defined]
+        except ProviderError as exc:
+            assert exc.code == "tool_not_found"
         else:
             raise AssertionError("неизвестный инструмент должен отвергаться")
 
@@ -348,10 +375,10 @@ def test_default_sparse_mode_is_local(monkeypatch):
 
 
 class _LocalProviderHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         body = json.dumps({"model_loaded": True, "device": "cuda"}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -359,7 +386,7 @@ class _LocalProviderHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         if self.path == "/encode_hybrid":

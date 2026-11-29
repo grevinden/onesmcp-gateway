@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Только для чтения прокси MCP-сервера RouterAI внутри gateway.
 
 Проект ``opencode.json`` подключает RouterAI напрямую — это было нужно лишь
@@ -17,9 +16,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
@@ -55,7 +55,7 @@ class RouterAIMCPConfig:
     timeout: float = 300.0
 
     @classmethod
-    def from_env(cls) -> "RouterAIMCPConfig":
+    def from_env(cls) -> RouterAIMCPConfig:
         return cls(
             url=os.environ.get("ROUTERAI_MCP_URL", DEFAULT_URL).rstrip("/"),
             token=os.environ.get("ROUTERAI_MCP_TOKEN", "").strip(),
@@ -81,7 +81,7 @@ class RouterAIMCPProxy:
         self._session: ClientSession | None = None
 
     @classmethod
-    def from_env(cls) -> "RouterAIMCPProxy":
+    def from_env(cls) -> RouterAIMCPProxy:
         return cls(RouterAIMCPConfig.from_env())
 
     def _safe(self, text: str) -> str:
@@ -89,7 +89,7 @@ class RouterAIMCPProxy:
         return text.replace(token, "***") if token else text
 
     @asynccontextmanager
-    async def connect(self) -> AsyncIterator["RouterAIMCPProxy"]:
+    async def connect(self) -> AsyncIterator[RouterAIMCPProxy]:
         """Открыть сессию, один раз прочитать каталог инструментов и держать её."""
         if not self.config.configured:
             self.error = "не задан ROUTERAI_MCP_TOKEN — инструменты RouterAI не публикуются"
@@ -99,42 +99,42 @@ class RouterAIMCPProxy:
 
         headers = {"Authorization": "Bearer " + self.config.token}
         try:
-            async with create_mcp_http_client(headers=headers) as client:
-                async with streamable_http_client(
+            async with (
+                create_mcp_http_client(headers=headers) as client,
+                streamable_http_client(
                     self.config.url, http_client=client
-                ) as (reader, writer):
-                    async with ClientSession(
-                        reader,
-                        writer,
-                        read_timeout_seconds=self.config.timeout,
-                    ) as session:
-                        init = await asyncio.wait_for(
-                            session.initialize(), CONNECT_TIMEOUT
-                        )
-                        listing = await asyncio.wait_for(
-                            session.list_tools(), CONNECT_TIMEOUT
-                        )
-                        self._session = session
-                        self.server_name = init.server_info.name
-                        self.server_version = init.server_info.version
-                        self.tools = [
-                            tool for tool in listing.tools if tool.name in ALLOWED_TOOLS
-                        ]
-                        self.blocked = sorted(
-                            tool.name
-                            for tool in listing.tools
-                            if tool.name not in ALLOWED_TOOLS
-                        )
-                        self.error = None
-                        logger.info(
-                            "RouterAI MCP: %s %s, доступно %d аналитических инструментов, "
-                            "заблокировано %d",
-                            self.server_name,
-                            self.server_version,
-                            len(self.tools),
-                            len(self.blocked),
-                        )
-                        yield self
+                ) as (reader, writer),
+                ClientSession(
+                    reader,
+                    writer,
+                    read_timeout_seconds=self.config.timeout,
+                ) as session,
+            ):
+                init = await asyncio.wait_for(session.initialize(), CONNECT_TIMEOUT)
+                listing = await asyncio.wait_for(
+                    session.list_tools(), CONNECT_TIMEOUT
+                )
+                self._session = session
+                self.server_name = init.server_info.name
+                self.server_version = init.server_info.version
+                self.tools = [
+                    tool for tool in listing.tools if tool.name in ALLOWED_TOOLS
+                ]
+                self.blocked = sorted(
+                    tool.name
+                    for tool in listing.tools
+                    if tool.name not in ALLOWED_TOOLS
+                )
+                self.error = None
+                logger.info(
+                    "RouterAI MCP: %s %s, доступно %d аналитических инструментов, "
+                    "заблокировано %d",
+                    self.server_name,
+                    self.server_version,
+                    len(self.tools),
+                    len(self.blocked),
+                )
+                yield self
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
