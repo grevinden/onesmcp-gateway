@@ -66,8 +66,22 @@ def _local_port() -> int:
     return port
 
 
+def _embeddings_service_online() -> bool:
+    """Жива ли настоящая локальная служба (по сведениям супервизора).
+
+    Порт `port_embeddings` перехвачен gateway, поэтому подключение к нему
+    отвечает и тогда, когда самой службы нет: перехват уводит запрос в цепочку.
+    Судить о локальном звене можно только по статусу службы, а не по порту.
+    """
+    services = _health().get("services") or {}
+    embeddings = services.get("embeddings") or {}
+    return bool(embeddings.get("online"))
+
+
 def _local_provider() -> LocalEmbeddingsProvider:
     port = _local_port()
+    if not _embeddings_service_online():
+        pytest.skip("локальная служба эмбеддингов не запущена (services.embeddings.online=false)")
     provider = LocalEmbeddingsProvider(
         LocalConfig(base_url="", timeout=120),
         port_provider=lambda: port,
@@ -94,6 +108,8 @@ def _redirect_or_skip() -> dict:
 def _fallback_local_or_none() -> LocalEmbeddingsProvider | None:
     """Живая локальная служба, если она готова; иначе None."""
     if read_embeddings_port(STATE_DB) is None:
+        return None
+    if not _embeddings_service_online():
         return None
     candidate = LocalEmbeddingsProvider(
         LocalConfig(base_url="", timeout=120),
