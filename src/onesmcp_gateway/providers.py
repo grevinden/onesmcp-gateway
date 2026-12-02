@@ -315,9 +315,21 @@ class ChainProvider:
         self.router = router
         self.local = local
         self.config = ChainConfig()
-        self.retry_deadline = (
-            BUSY_RETRY_SECONDS if retry_deadline is None else retry_deadline
-        )
+        raw_retry = os.environ.get("ONESMCP_BUSY_RETRY_SECONDS", "").strip()
+        if retry_deadline is not None:
+            self.retry_deadline = retry_deadline
+        elif raw_retry:
+            try:
+                self.retry_deadline = max(0.0, float(raw_retry))
+            except ValueError:
+                logger.warning(
+                    "ONESMCP_BUSY_RETRY_SECONDS=%r не число — беру %.0f с",
+                    raw_retry,
+                    BUSY_RETRY_SECONDS,
+                )
+                self.retry_deadline = BUSY_RETRY_SECONDS
+        else:
+            self.retry_deadline = BUSY_RETRY_SECONDS
         self.fallbacks = 0
         self.busy_retries = 0
         self.last_fallback: str | None = None
