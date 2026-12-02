@@ -210,6 +210,11 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             # Метка держателя обязана быть честной: настоящая служба называет
             # bulk «indexing», а запрос поиска — «search».
             busy = self.server.busy_with()
+            # Собственная работа важнее чужой, но если этот гейтвей сейчас
+            # ничего не считает, честно показываем занятость звена: башня
+            # может индексировать базу другого клиента, и поиск подождёт.
+            if busy is None:
+                busy = stats.get("busy_with")
             stats["busy_with"] = busy
             stats["embeddings_busy"] = busy
             self._send(stats)

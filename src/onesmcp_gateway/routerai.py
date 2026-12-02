@@ -25,9 +25,20 @@ from typing import Any
 class ProviderError(RuntimeError):
     """Отказ провайдера с кодом, понятным клиенту one-s-mcp."""
 
-    def __init__(self, message: str, *, code: str = "provider_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "provider_error",
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        # HTTP-статус и подсказка Retry-After нужны цепочке, чтобы отличить
+        # временную занятость звена от настоящего отказа.
+        self.status = status
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)

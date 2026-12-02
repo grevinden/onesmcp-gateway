@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +26,11 @@ from onesmcp_gateway.providers import (
     LocalEmbeddingsProvider,
     build_provider,
 )
-from onesmcp_gateway.routerai import RouterAIConfig, RouterAIProvider
+from onesmcp_gateway.routerai import (
+    ProviderError,
+    RouterAIConfig,
+    RouterAIProvider,
+)
 from onesmcp_gateway.routerai_mcp import RouterAIMCPProxy
 
 pytestmark = pytest.mark.live
@@ -62,10 +68,45 @@ def _local_port() -> int:
 
 def _local_provider() -> LocalEmbeddingsProvider:
     port = _local_port()
-    return LocalEmbeddingsProvider(
+    provider = LocalEmbeddingsProvider(
         LocalConfig(base_url="", timeout=120),
         port_provider=lambda: port,
         name="local",
+    )
+    ok, error = provider.reachable()
+    if not ok:
+        pytest.skip(f"локальная служба не готова: {error}")
+    return provider
+
+
+def _redirect_or_skip() -> dict:
+    redirect = _health().get("embeddings_redirect") or {}
+    if not redirect.get("active"):
+        pytest.skip("перехват не активен")
+    try:
+        with socket.create_connection(("127.0.0.1", redirect["port"]), timeout=2):
+            pass
+    except OSError as exc:
+        pytest.skip(f"перехваченный порт не слушается: {exc}")
+    return redirect
+
+
+def _fallback_local_or_none() -> LocalEmbeddingsProvider | None:
+    """Живая локальная служба, если она готова; иначе None."""
+    if read_embeddings_port(STATE_DB) is None:
+        return None
+    candidate = LocalEmbeddingsProvider(
+        LocalConfig(base_url="", timeout=120),
+        port_provider=_local_port,
+        name="local",
+    )
+    ok, _ = candidate.reachable()
+    return candidate if ok else None
+
+
+def _down_local() -> LocalEmbeddingsProvider:
+    return LocalEmbeddingsProvider(
+        LocalConfig(base_url="http://127.0.0.1:1", timeout=2.0), name="local"
     )
 
 
@@ -177,8 +218,8 @@ def test_live_chain_falls_back_when_tower_is_down():
 
 
 def test_live_chain_falls_back_to_local_when_routerai_rejects_key():
-    if read_embeddings_port(STATE_DB) is None:
-        pytest.skip("локальная служба недоступна")
+    if _fallback_local_or_none() is None:
+        pytest.skip("локальная служба не готова")
     chain, _ = build_provider(
         target="http://127.0.0.1:1",
         api_key="invalid-key",
@@ -265,9 +306,7 @@ def test_live_chain_falls_through_tower_http_error():
 
 
 def test_live_gateway_intercepts_hybrid_and_rerank():
-    redirect = _health().get("embeddings_redirect") or {}
-    if not redirect.get("active"):
-        pytest.skip("перехват не активен")
+    redirect = _redirect_or_skip()
     port = redirect["port"]
     before = dict(redirect["provider"]["by_tier"])
 
@@ -296,9 +335,7 @@ def test_live_gateway_intercepts_hybrid_and_rerank():
 
 
 def test_live_gateway_rejects_non_bool_bulk():
-    redirect = _health().get("embeddings_redirect") or {}
-    if not redirect.get("active"):
-        pytest.skip("перехват не активен")
+    redirect = _redirect_or_skip()
 
     with pytest.raises(urllib.error.HTTPError) as info:
         _post(
@@ -324,3 +361,213 @@ def test_live_routerai_mcp_readonly_call():
 
     result = asyncio.run(scenario())
     assert result is not None
+
+
+class _TowerWarmingHandler(BaseHTTPRequestHandler):
+    """Настоящий HTTP-сервер: порт жив, но модель ещё поднимается."""
+
+    def do_GET(self) -> None:
+        self._send(200, {"model_loaded": False, "busy_with": "warming_up"})
+
+    def do_POST(self) -> None:
+        self.server.posts += 1  # type: ignore[attr-defined]
+        self._send(500, {"error": "расчёт не должен вызываться"})
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class _TowerBusyHandler(BaseHTTPRequestHandler):
+    """Настоящий HTTP-сервер: расчёт отклоняется 503 с кодом занятости."""
+
+    def do_GET(self) -> None:
+        self._send(200, {"model_loaded": True, "busy_with": None})
+
+    def do_POST(self) -> None:
+        self.server.posts += 1  # type: ignore[attr-defined]
+        self._send(
+            503,
+            {"error": "идёт индексация", "code": "indexing"},
+            {"Retry-After": "1"},
+        )
+
+    def _send(
+        self, status: int, payload: dict, headers: dict[str, str] | None = None
+    ) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def test_live_service_busy_error_carries_code_and_retry_after():
+    """Отказ занятости доносит код и Retry-After до цепочки, а не только текст."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerBusyHandler)
+    server.posts = 0  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        provider = LocalEmbeddingsProvider(
+            LocalConfig(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                timeout=5.0,
+            ),
+            name="tower",
+        )
+        with pytest.raises(ProviderError) as info:
+            provider.embeddings(["проверка занятости"])
+        assert info.value.code == "indexing"
+        assert info.value.status == 503
+        assert info.value.retry_after == 1.0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_live_chain_skips_tower_until_model_loaded():
+    """Отвечающий /stats без model_loaded — не готовое звено: tower не зовут."""
+    local = _fallback_local_or_none()
+    router = RouterAIProvider(RouterAIConfig.from_env())
+    if local is None and not router.config.configured:
+        pytest.skip("нет ни готовой локальной службы, ни RouterAI")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerWarmingHandler)
+    server.posts = 0  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        warming = LocalEmbeddingsProvider(
+            LocalConfig(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                timeout=5.0,
+            ),
+            name="tower",
+        )
+        chain = ChainProvider(
+            tower=warming,
+            router=router,
+            local=local or _down_local(),
+        )
+
+        dense = chain.embeddings(["проверка прогрева tower"])
+        assert len(dense[0]) == 1024
+        assert server.posts == 0  # type: ignore[attr-defined]
+        assert chain.by_tier["tower"] == 0
+        assert chain.by_tier["routerai"] + chain.by_tier["local"] == 1
+        assert chain.last_fallback is not None
+        assert "не готова" in chain.last_fallback
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_live_chain_waits_out_busy_tier_then_falls_through():
+    """503 занятости — не отказ: цепочка ждёт и повторяет, затем идёт дальше."""
+    local = _fallback_local_or_none()
+    router = RouterAIProvider(RouterAIConfig.from_env())
+    if local is None and not router.config.configured:
+        pytest.skip("нет ни готовой локальной службы, ни RouterAI")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerBusyHandler)
+    server.posts = 0  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        busy = LocalEmbeddingsProvider(
+            LocalConfig(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                timeout=5.0,
+            ),
+            name="tower",
+        )
+        chain = ChainProvider(
+            tower=busy,
+            router=router,
+            local=local or _down_local(),
+            retry_deadline=0.4,
+        )
+
+        started = time.monotonic()
+        dense = chain.embeddings(["проверка занятости tower"])
+        elapsed = time.monotonic() - started
+
+        assert len(dense[0]) == 1024
+        assert chain.by_tier["tower"] == 0
+        assert chain.by_tier["routerai"] + chain.by_tier["local"] == 1
+        assert chain.busy_retries >= 1
+        assert server.posts >= 2  # type: ignore[attr-defined]
+        assert elapsed >= 0.35
+        assert chain.last_fallback is not None
+        assert chain.last_fallback.startswith("tower:")
+        assert "indexing" in chain.last_fallback
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_live_chain_stats_report_real_state():
+    """`/stats` цепочки повторяет состояние звена, а не выдумывает готовность."""
+    down_tower = LocalEmbeddingsProvider(
+        LocalConfig(base_url="http://127.0.0.1:1", timeout=2.0), name="tower"
+    )
+    down_local = LocalEmbeddingsProvider(
+        LocalConfig(base_url="http://127.0.0.1:1", timeout=2.0), name="local"
+    )
+    dead = ChainProvider(
+        tower=down_tower,
+        router=RouterAIProvider(RouterAIConfig(api_key="")),
+        local=down_local,
+    )
+    stats = dead.stats()
+    assert stats["tier"] == "local"
+    assert stats["model_loaded"] is False
+    assert stats["device"] == "cpu"
+    assert stats["active_device"] == "cpu"
+
+    # Активное звено RouterAI — удалённый расчёт, а не выдуманная видеокарта.
+    routed = ChainProvider(
+        tower=down_tower,
+        router=RouterAIProvider(RouterAIConfig(api_key="routerai-key")),
+        local=down_local,
+    )
+    stats = routed.stats()
+    assert stats["tier"] == "routerai"
+    assert stats["active_device"] == "remote"
+    # Срок пачки — по худшему звену: локальная служба может быть на CPU.
+    assert stats["device"] == "cpu"
+
+    if read_embeddings_port(STATE_DB) is None:
+        return
+    local = _fallback_local_or_none()
+    if local is None:
+        return
+    truth = local.stats()
+    chain = ChainProvider(
+        tower=down_tower,
+        router=RouterAIProvider(RouterAIConfig(api_key="")),
+        local=local,
+    )
+    stats = chain.stats()
+    assert stats["tier"] == "local"
+    assert stats["model_loaded"] == truth["model_loaded"]
+    assert stats["active_device"] == truth["device"]
+    # device — худший случай для срока пачки: локальный CPU остаётся звеном.
+    assert stats["device"] == "cpu"
+    assert stats["busy_with"] == truth["busy_with"]
+
