@@ -47,12 +47,15 @@ tower — только подсказка: ошибка самого запро�
 ## Машина-помощник (tower)
 
 tower — Linux-машина с GPU, на которой запущена служба `onesmcp-embeddings`
-(репозиторий `grevinden/onesmcp-embeddings`, версия 0.1.2). Это клон расчётной
+(репозиторий `grevinden/onesmcp-embeddings`, актуальная версия 0.1.5). Это клон расчётной
 части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
 `/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
 моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
+В 0.1.3–0.1.5 добавлены OpenAI-совместимые `/v1/embeddings` и `/v1/models`,
+Docker-образ (CUDA 13, GHCR), дашборд с `/metrics`, автозагрузка моделей с
+прогрессом и экономная загрузка файлов моделей (без лишних ~2.27 ГБ).
 
-Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 onesmcp-embeddings-linux`,
+Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 onesmcp-embeddings-linux`,
 systemd-юнит `onesmcp-embeddings.service` из того же репозитория. Слушает
 `127.0.0.1:60174`; для доступа по сети — `ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и
 ограничение порта фаерволом (авторизации нет). Проверка — `GET /stats`:

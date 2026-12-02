@@ -90,10 +90,10 @@ tower — отдельная Linux-машина с видеокартой, на 
 | `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
 | `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
 
-Ставится на Linux с Python 3.11+ и GPU:
+Ставится на Linux с Python 3.11+ и GPU (актуальная версия — `v0.1.5`: к протоколу расчета добавлены OpenAI-совместимые `/v1/embeddings` и `/v1/models`, Docker-образ CUDA 13 в GHCR и дашборд с `/metrics`):
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
     onesmcp-embeddings-linux
 ```
 
