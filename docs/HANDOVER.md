@@ -247,6 +247,9 @@ create`, загрузка артефактов `uv build`. Откат — уст
 `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.4` и
 `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8`.
 
-CI: в обоих репозиториях workflow `Tests` гоняет pytest на `main` и тегах; в
-репозитории служб есть `Build and publish Docker image` (GHCR). Результаты
-проверяются через `gh run list --repo <repo>`.
+CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на
+`main` и тегах, `Build and publish Docker image` публикует образ в GHCR;
+результаты проверяются через `gh run list --repo grevinden/onesmcp-embeddings`.
+У gateway workflow нет — тесты запускаются локально:
+`uv run --extra dev pytest` (живые проверки требуют доступных tower и токенов;
+без запущенного Desktop два теста пропускаются).
