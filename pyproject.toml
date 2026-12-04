@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "onesmcp-gateway"
-version = "0.5.6"
+version = "0.5.7"
 description = "Сетевой MCP-гейтвей к службам one-s-mcp с цепочкой tower → RouterAI → локальная служба и аналитическим MCP-прокси"
 readme = "README.md"
 requires-python = ">=3.12"

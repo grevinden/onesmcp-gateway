@@ -101,14 +101,15 @@ Gateway обращается по алиасу `onesmcp-embeddings` и подх�
 | `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
 | `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
 
-Актуальная версия — `v0.1.8`: контекст 8192 токена по умолчанию, текущие
+Актуальная версия — `v0.1.9`: контекст 8192 токена по умолчанию, текущие
 параметры модели в `/stats`, `/v1/models` и на дашборде, OpenAI-совместимые
-`/v1/embeddings` и `/v1/models`, дашборд с `/metrics`. Рабочий сервер обновляется
-из образа `ghcr.io/grevinden/onesmcp-embeddings:0.1.8` (CUDA 13) вручную. Если
-сервер поднимается заново из исходников, допустим запуск пакетом:
+`/v1/embeddings` и `/v1/models`, дашборд с `/metrics`; пустой список текстов
+возвращает пустой результат, а не `500`. Рабочий сервер обновляется из образа
+`ghcr.io/grevinden/onesmcp-embeddings:0.1.9` (CUDA 13) вручную. Если сервер
+поднимается заново из исходников, допустим запуск пакетом:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
     onesmcp-embeddings-linux
 ```
 
@@ -127,7 +128,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 curl -s http://onesmcp-embeddings:60174/stats
 ```
 
-Ожидаемо: `"version":"0.1.8"`, `"model_loaded":true`, `"reranker_loaded":true`,
+Ожидаемо: `"version":"0.1.9"`, `"model_loaded":true`, `"reranker_loaded":true`,
 `"device":"cuda"`, `"model_name":"BAAI/bge-m3"` и блок `model_parameters`
 (`context_length=8192`, `embedding_dimensions=1024`, `fp16`, реранкер). `GET
 /v1/models` отдаёт те же параметры в карточках моделей, а дашборд `http://tower:60174/`
@@ -173,7 +174,7 @@ URL. Путь в конце адреса (`/embeddings`) — префикс, п�
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.6 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.7 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 
