@@ -11,17 +11,20 @@ MCP-прокси RouterAI работает отдельно и на эту це�
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import random
+import ssl
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .embeddings_redirect import DEFAULT_TARGET, read_embeddings_port
 from .routerai import ProviderError, RouterAIConfig, RouterAIProvider
@@ -41,7 +44,11 @@ BUSY_MAX_DELAY = 15.0
 RETRYABLE_CODES = frozenset({"warming_up", "indexing", "search", "busy"})
 
 
-def _service_error(path: str, exc: urllib.error.HTTPError) -> ProviderError:
+def _service_error(
+    path: str,
+    exc: urllib.error.HTTPError,
+    redact: Callable[[str], str] | None = None,
+) -> ProviderError:
     """Разобрать отказ службы: код и Retry-After нужны цепочке."""
     code = "http_error"
     detail = ""
@@ -64,6 +71,8 @@ def _service_error(path: str, exc: urllib.error.HTTPError) -> ProviderError:
         message += f" [{code}]"
     if detail:
         message += f": {detail}"
+    if redact is not None:
+        message = redact(message)
     return ProviderError(
         message, code=code, status=exc.code, retry_after=retry_after
     )
@@ -85,25 +94,144 @@ def _as_sparse(vector: dict[str, Any]) -> tuple[list[int], list[float]]:
     return indices, values
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    """Флаг окружения: ``0/false/no/off`` — выключено, пусто — умолчание."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def split_target(raw: str) -> tuple[str, str, str]:
+    """Разделить адрес службы на (URL без секрета, логин, пароль).
+
+    Учётные данные могут стоять в URL (``https://user:pass@host``) или
+    задаваться отдельными переменными среды. В ``base_url`` они не попадают:
+    иначе секрет утёк бы в ``/health``, логи и сообщения об ошибках.
+    """
+    value = raw.strip()
+    if not value:
+        raise ValueError("пустой адрес службы эмбеддингов")
+    if "://" not in value:
+        value = "http://" + value
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"}:
+        raise ValueError(
+            f"адрес службы эмбеддингов: поддерживаются только http и https, "
+            f"получено {parts.scheme!r}"
+        )
+    if not parts.hostname:
+        raise ValueError("адрес службы эмбеддингов: не указан хост")
+    if parts.query or parts.fragment:
+        raise ValueError("адрес службы эмбеддингов: query и fragment не поддерживаются")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"адрес службы эмбеддингов: неверный порт ({exc})") from None
+    host = parts.hostname
+    if ":" in host:  # IPv6-литерал
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port is not None else host
+    base = urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+    return base, unquote(parts.username or ""), unquote(parts.password or "")
+
+
 @dataclass(frozen=True)
 class LocalConfig:
     base_url: str = DEFAULT_TARGET
     timeout: float = LOCAL_TIMEOUT
     probe_timeout: float = PROBE_TIMEOUT
+    # Секреты не должны попадать даже в repr() конфигурации.
+    username: str = field(repr=False, default="")
+    password: str = field(repr=False, default="")
+    ca_bundle: str = field(repr=False, default="")
+    verify_tls: bool = True
+
+    def __post_init__(self) -> None:
+        # Даже при прямом конструировании userinfo не остаётся в base_url:
+        # иначе пароль утёк бы в /health и логи. Пустой адрес допустим — так
+        # собирается локальное звено с динамическим портом.
+        if not self.base_url:
+            return
+        base, url_user, url_password = split_target(self.base_url)
+        object.__setattr__(self, "base_url", base)
+        if not self.username and url_user:
+            object.__setattr__(self, "username", url_user)
+        if not self.password and url_password:
+            object.__setattr__(self, "password", url_password)
 
     @classmethod
     def from_env(cls, target: str | None = None) -> LocalConfig:
         base = (target or os.environ.get("ONESMCP_EMBEDDINGS_TARGET", "")).strip()
+        base_url, url_user, url_password = split_target(base or DEFAULT_TARGET)
+        # Пароль лучше держать в отдельной переменной, а не в URL, который
+        # виден в списке аргументов процесса. Переменная сильнее URL.
+        username = os.environ.get("ONESMCP_EMBEDDINGS_USERNAME", "").strip() or url_user
+        password = os.environ.get("ONESMCP_EMBEDDINGS_PASSWORD", "") or url_password
         return cls(
-            base_url=(base or DEFAULT_TARGET).rstrip("/"),
+            base_url=base_url,
             timeout=float(
                 os.environ.get("ONESMCP_EMBEDDINGS_TIMEOUT", str(LOCAL_TIMEOUT))
             ),
+            username=username,
+            password=password,
+            ca_bundle=os.environ.get("ONESMCP_EMBEDDINGS_CA_BUNDLE", "").strip(),
+            verify_tls=_env_flag("ONESMCP_EMBEDDINGS_TLS_VERIFY", True),
         )
 
     @property
     def configured(self) -> bool:
         return bool(self.base_url)
+
+    @property
+    def auth_configured(self) -> bool:
+        return bool(self.username or self.password)
+
+    @property
+    def https(self) -> bool:
+        return self.base_url.startswith("https://")
+
+
+class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Не отдавать Basic-заголовок чужому хосту при редиректе.
+
+    Реверс-прокси может перенаправить на страницу входа или на другой узел;
+    учётные данные должны остаться только у исходного адреса.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+def _tls_context(config: LocalConfig) -> tuple[ssl.SSLContext | None, str | None]:
+    """Контекст TLS: системные CA, свой CA-файл или явное отключение проверки."""
+    if not config.https:
+        return None, None
+    if not config.verify_tls:
+        logger.warning(
+            "проверка TLS-сертификата отключена для %s — соединение не защищено "
+            "от подмены",
+            config.base_url,
+        )
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context, None
+    try:
+        return ssl.create_default_context(cafile=config.ca_bundle or None), None
+    except (OSError, ssl.SSLError) as exc:
+        return None, f"не удалось загрузить CA-файл {config.ca_bundle!r}: {exc}"
 
 
 class LocalEmbeddingsProvider:
@@ -124,6 +252,37 @@ class LocalEmbeddingsProvider:
         self.requests = 0
         self.errors = 0
         self.last_error: str | None = None
+        self._tls_context, self._tls_error = _tls_context(config)
+        self._authorization = ""
+        if config.auth_configured:
+            raw = f"{config.username}:{config.password}".encode()
+            self._authorization = "Basic " + base64.b64encode(raw).decode("ascii")
+            if config.base_url.startswith("http://"):
+                logger.warning(
+                    "Basic-авторизация к %s идёт по HTTP: логин и пароль "
+                    "передаются без шифрования",
+                    config.base_url,
+                )
+        handlers: list[Any] = [_SameHostAuthRedirect()]
+        if self._tls_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self._tls_context))
+        # Пустой ProxyHandler не задаём: переменные HTTP(S)_PROXY остаются
+        # рабочими, если в сети есть корпоративный прокси.
+        self._opener = urllib.request.build_opener(*handlers)
+
+    def _safe(self, text: str) -> str:
+        for secret in (self.config.password, self._authorization):
+            if secret:
+                text = text.replace(secret, "***")
+        return text
+
+    def _headers(self, *, body: bool = False) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if body:
+            headers["Content-Type"] = "application/json"
+        if self._authorization:
+            headers["Authorization"] = self._authorization
+        return headers
 
     def _url(self, path: str) -> str:
         if self.port_provider is not None:
@@ -134,6 +293,8 @@ class LocalEmbeddingsProvider:
                     code="local_embeddings_unavailable",
                 )
             return f"http://127.0.0.1:{port}{path}"
+        if self._tls_error:
+            raise ProviderError(self._tls_error, code="tls_config_error")
         return self.config.base_url + path
 
     def _post(
@@ -142,41 +303,43 @@ class LocalEmbeddingsProvider:
         request = urllib.request.Request(
             self._url(path),
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=self._headers(body=True),
             method="POST",
         )
         self.requests += 1
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 request, timeout=timeout or self.config.timeout
             ) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             self.errors += 1
-            error = _service_error(path, exc)
+            error = _service_error(path, exc, self._safe)
             self.last_error = str(error)
             raise error from None
         except Exception as exc:  # noqa: BLE001
             self.errors += 1
-            self.last_error = repr(exc)
-            raise ProviderError(f"служба эмбеддингов {path}: {exc!r}") from None
+            self.last_error = self._safe(repr(exc))
+            raise ProviderError(self._safe(f"служба эмбеддингов {path}: {exc!r}")) from None
 
     def _get(self, path: str, timeout: float | None = None) -> Any:
-        request = urllib.request.Request(self._url(path), method="GET")
+        request = urllib.request.Request(
+            self._url(path), headers=self._headers(), method="GET"
+        )
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 request, timeout=timeout or self.config.timeout
             ) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             self.errors += 1
-            error = _service_error(path, exc)
+            error = _service_error(path, exc, self._safe)
             self.last_error = str(error)
             raise error from None
         except Exception as exc:  # noqa: BLE001
             self.errors += 1
-            self.last_error = repr(exc)
-            raise ProviderError(f"служба эмбеддингов {path}: {exc!r}") from None
+            self.last_error = self._safe(repr(exc))
+            raise ProviderError(self._safe(f"служба эмбеддингов {path}: {exc!r}")) from None
 
     def probe(self, timeout: float | None = None) -> dict[str, Any]:
         """Снимок /stats; отказ — ProviderError."""
@@ -284,7 +447,11 @@ class LocalEmbeddingsProvider:
     def status(self) -> dict[str, Any]:
         return {
             "provider": self.name,
+            # base_url уже без userinfo: логин и пароль не уходят в /health.
             "base_url": self.config.base_url,
+            "https": self.config.https,
+            "auth_configured": bool(self._authorization),
+            "tls_verify": self.config.verify_tls,
             "dynamic_port": self.port_provider is not None,
             "requests": self.requests,
             "errors": self.errors,

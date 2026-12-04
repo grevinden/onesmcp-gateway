@@ -901,7 +901,7 @@ wheels = [
 
 [[package]]
 name = "onesmcp-gateway"
-version = "0.5.1"
+version = "0.5.6"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -911,11 +911,13 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "cryptography" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "mitmproxy", specifier = ">=12,<13" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },

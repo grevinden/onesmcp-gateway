@@ -318,7 +318,8 @@ def main(argv: list[str] | None = None) -> None:
         "--embeddings-target",
         default=os.environ.get("ONESMCP_EMBEDDINGS_TARGET", ""),
         help=(
-            "адрес машины-помощника (tower) — первого звена цепочки "
+            "адрес машины-помощника (tower) — первого звена цепочки: http или "
+            "https, допускаются путь-префикс и userinfo для Basic-авторизации "
             f"(по умолчанию {DEFAULT_TARGET})"
         ),
     )

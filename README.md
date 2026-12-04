@@ -135,6 +135,33 @@ curl -s http://onesmcp-embeddings:60174/stats
 sparse (BM25) и rerank — идут на него, и это бесплатно. Поиск, слияние выдачи и
 базы остаются на Windows: tower считает только векторы и оценки.
 
+### Доступ через интернет: TLS и Basic-авторизация
+
+Служба может стоять за реверс-прокси, который снаружи принимает HTTPS с
+Basic-авторизацией и передаёт запрос внутреннему `onesmcp-embeddings` уже без
+шифрования. Гейтвей работает TLS-клиентом: достаточно указать адрес с `https://`,
+логин и пароль. Учётные данные лучше держать в отдельных переменных, а не в URL:
+URL виден в списке процессов и в аргументах службы.
+
+```powershell
+setx ONESMCP_EMBEDDINGS_TARGET   "https://edge.example.com/embeddings"
+setx ONESMCP_EMBEDDINGS_USERNAME "user"
+setx ONESMCP_EMBEDDINGS_PASSWORD "password"
+
+# если у прокси собственный CA, а не публичный
+setx ONESMCP_EMBEDDINGS_CA_BUNDLE "C:\certs\edge-ca.pem"
+```
+
+Допустим и вариант `https://user:password@edge.example.com/embeddings`, но
+отдельные переменные безопаснее: `ONESMCP_EMBEDDINGS_PASSWORD` сильнее пароля из
+URL. Путь в конце адреса (`/embeddings`) — префикс, под которым прокси
+опубликовал службу; гейтвей добавляет к нему `/stats`, `/encode`,
+`/encode_hybrid` и `/rerank`. Сертификат проверяется по системным CA или по
+файлу из `ONESMCP_EMBEDDINGS_CA_BUNDLE`; отключить проверку можно только явно —
+`ONESMCP_EMBEDDINGS_TLS_VERIFY=0` (не рекомендуется). Секреты не попадают в
+`/health`, логи и сообщения об ошибках, а при редиректе на другой хост заголовок
+`Authorization` не передаётся.
+
 ### Про пропуск расчёта one-s-mcp
 
 В сборке one-s-mcp есть переменные `ONESMCP_COMPUTE_PASS` и `ONESMCP_COMPUTE_SESSION` — пропуск для расчёта в серверной установке. На одиночной Windows-машине их нет: пропуска расчёта нет, `embedding_device=cpu`, сеанс ни к какой машине не привязан. Gateway их не использует и не перезаписывает. Подробный разбор — в отчёте `вынос-расчётов-эмбеддингов.md`, раздел 1.1.
@@ -146,7 +173,7 @@ sparse (BM25) и rerank — идут на него, и это бесплатно
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.5 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.6 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 
@@ -392,7 +419,10 @@ Get-WinEvent -LogName Application -MaxEvents 20 |
 |---|---|---|
 | `ROUTERAI_API_KEY` | — | ключ OpenAI-совместимого API (`sk-...`) |
 | `ROUTERAI_MCP_TOKEN` | — | токен MCP-сервера (`rmcp-...`) |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
+| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес первого звена; допустимы `https://`, путь-префикс и userinfo |
+| `ONESMCP_EMBEDDINGS_USERNAME` / `ONESMCP_EMBEDDINGS_PASSWORD` | — | Basic-авторизация на реверс-прокси; сильнее userinfo из URL |
+| `ONESMCP_EMBEDDINGS_CA_BUNDLE` | — | PEM-файл CA для проверки TLS-сертификата прокси |
+| `ONESMCP_EMBEDDINGS_TLS_VERIFY` | `1` | `0` — отключить проверку сертификата (не рекомендуется) |
 | `ONESMCP_BUSY_RETRY_SECONDS` | `20` | бюджет ожидания занятого звена (503 с `Retry-After`), с |
 | `ONESMCP_GW_HOST` / `ONESMCP_GW_PORT` | `0.0.0.0` / `60180` | адрес и порт гейтвея |
 

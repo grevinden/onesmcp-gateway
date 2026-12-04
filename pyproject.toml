@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "onesmcp-gateway"
-version = "0.5.5"
+version = "0.5.6"
 description = "Сетевой MCP-гейтвей к службам one-s-mcp с цепочкой tower → RouterAI → локальная служба и аналитическим MCP-прокси"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,7 +25,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10"]
+# cryptography нужен тестам транспорта: они поднимают настоящий HTTPS-сервер
+# с самоподписанным сертификатом, без внешних утилит вроде openssl.
+dev = ["pytest>=8,<10", "cryptography>=42"]
 
 [project.scripts]
 onesmcp-gateway = "onesmcp_gateway.server:main"

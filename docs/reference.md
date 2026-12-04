@@ -70,6 +70,24 @@ systemd-юнит `onesmcp-embeddings.service` из того же репозит�
 считает на нём всё; поиск и слияние остаются на Windows. Подробнее — в
 [README](../README.md#машина-помощник-tower).
 
+### Транспорт до первого звена
+
+Гейтвей умеет ходить к службе напрямую по `http://`, через TLS (`https://`) и
+через реверс-прокси с Basic-авторизацией. Адрес задаётся
+`ONESMCP_EMBEDDINGS_TARGET`; допускается путь-префикс
+(`https://edge.example.com/embeddings`) — он сохраняется при вызове `/stats`,
+`/encode`, `/encode_hybrid` и `/rerank`. Учётные данные берутся из userinfo URL
+(`https://user:pass@host`) или из `ONESMCP_EMBEDDINGS_USERNAME` и
+`ONESMCP_EMBEDDINGS_PASSWORD`; переменные сильнее URL. Пароль в URL виден в
+списке процессов, поэтому предпочтительны отдельные переменные.
+
+Сертификат проверяется по системным CA; собственный CA прокси задаётся
+`ONESMCP_EMBEDDINGS_CA_BUNDLE` (PEM). Отключение проверки — только явное,
+`ONESMCP_EMBEDDINGS_TLS_VERIFY=0`. Секреты вычищаются из `/health`, логов и
+текстов ошибок; при редиректе на другой хост `Authorization` не передаётся.
+Basic-авторизация по `http://` передаёт пароль открытым текстом — гейтвей
+предупреждает об этом в логе.
+
 ## Переменные окружения
 
 Все переменные необязательны, кроме токенов — без них соответствующий функционал отключается.
@@ -84,7 +102,10 @@ systemd-юнит `onesmcp-embeddings.service` из того же репозит�
 | `ROUTERAI_TIMEOUT` | `120` | таймаут API, с |
 | `ROUTERAI_MCP_URL` | `https://routerai.ru/api/v1/mcp` | MCP-endpoint |
 | `ROUTERAI_MCP_TIMEOUT` | `300` | таймаут вызова MCP, с |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
+| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес первого звена; допустимы `https://`, путь-префикс и userinfo |
+| `ONESMCP_EMBEDDINGS_USERNAME` / `ONESMCP_EMBEDDINGS_PASSWORD` | — | Basic-авторизация на реверс-прокси; сильнее userinfo из URL |
+| `ONESMCP_EMBEDDINGS_CA_BUNDLE` | — | PEM-файл CA для проверки TLS-сертификата прокси |
+| `ONESMCP_EMBEDDINGS_TLS_VERIFY` | `1` | `0` — отключить проверку сертификата (не рекомендуется) |
 | `ONESMCP_EMBEDDINGS_TIMEOUT` | `3600` | таймаут локального гибридного расчёта, с |
 | `ONESMCP_BUSY_RETRY_SECONDS` | `20` | бюджет ожидания занятого звена, с; нечисловое значение → умолчание |
 | `ONESMCP_GW_HOST` | `0.0.0.0` | адрес прослушивания |

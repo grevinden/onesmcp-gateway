@@ -13,7 +13,7 @@
 
 | Что | Где | Версия | Релиз |
 |---|---|---|---|
-| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.5` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.5` |
+| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.6` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.6` |
 | GPU-служба эмбеддингов (контейнер на `192.168.1.99`, локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.8` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8` |
 | История и полный разбор задачи | [EMBEDDINGS_REPORT.md](EMBEDDINGS_REPORT.md) (копия отчёта из рабочей папки, обновлена) | — | лежит в репозитории gateway |
 | Настоящая справка по настройкам | [reference.md](reference.md), `README.md` обоих репозиториев | — | — |
@@ -131,6 +131,53 @@ uv tool install --force --from \
 Юнит `onesmcp-embeddings.service` лежит в репозитории службы; для работы без
 входа в сессию включите `loginctl enable-linger "$USER"`.
 
+### 3.3 Доступ снаружи: реверс-прокси, TLS и Basic-авторизация
+
+Внутри сети служба по-прежнему говорит по незашифрованному HTTP. Наружу её
+публикует реверс-прокси (nginx, Caddy, Traefik и т. п.): он принимает TLS,
+проверяет Basic-авторизацию и проксирует запрос на внутренний
+`http://192.168.1.99:60174` без шифрования. Гейтвей в этом случае — TLS-клиент,
+которому не нужны ни SSH-туннели, ни локальная служба.
+
+На рабочей Windows-машине достаточно задать адрес и учётные данные. Пароль
+держите в отдельной переменной, а не в URL: URL виден в списке процессов.
+
+```powershell
+setx ONESMCP_EMBEDDINGS_TARGET   "https://edge.example.com/embeddings"
+setx ONESMCP_EMBEDDINGS_USERNAME "user"
+setx ONESMCP_EMBEDDINGS_PASSWORD "password"
+setx ONESMCP_EMBEDDINGS_CA_BUNDLE "C:\certs\edge-ca.pem"   # если CA не публичный
+```
+
+После `setx` перезапустите службу гейтвея
+(`onesmcp-gateway-service.exe restart`). Путь `/embeddings` — префикс, под
+которым прокси опубликовал службу; он сохраняется для всех вызовов
+(`/stats`, `/encode`, `/encode_hybrid`, `/rerank`). Сертификат проверяется по
+системным CA или по `ONESMCP_EMBEDDINGS_CA_BUNDLE`; отключение проверки —
+только явное `ONESMCP_EMBEDDINGS_TLS_VERIFY=0`. Секреты не попадают в `/health`,
+логи и ошибки, а при редиректе на чужой хост `Authorization` не передаётся.
+
+Пример nginx (замените имя, сертификат и файл с паролем):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name edge.example.com;
+    ssl_certificate     /etc/nginx/certs/edge.pem;
+    ssl_certificate_key /etc/nginx/certs/edge.key;
+
+    location /embeddings/ {
+        auth_basic           "embeddings";
+        auth_basic_user_file /etc/nginx/embeddings.htpasswd;
+        proxy_pass           http://192.168.1.99:60174/;
+        proxy_read_timeout   3600s;
+    }
+}
+```
+
+Basic-авторизация без TLS не защищает пароль: схема `http://user:pass@host`
+допустима только в доверенной сети, и гейтвей предупреждает о ней в логе.
+
 ## 4. Переменные окружения
 
 ### Gateway
@@ -145,7 +192,10 @@ uv tool install --force --from \
 | `ROUTERAI_TIMEOUT` | `120` | таймаут API, с |
 | `ROUTERAI_MCP_URL` | `https://routerai.ru/api/v1/mcp` | MCP-endpoint |
 | `ROUTERAI_MCP_TIMEOUT` | `300` | таймаут MCP-вызова, с |
-| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес tower |
+| `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес первого звена; допустимы `https://`, путь-префикс и userinfo |
+| `ONESMCP_EMBEDDINGS_USERNAME` / `ONESMCP_EMBEDDINGS_PASSWORD` | — | Basic-авторизация на реверс-прокси; сильнее userinfo из URL |
+| `ONESMCP_EMBEDDINGS_CA_BUNDLE` | — | PEM-файл CA для проверки TLS-сертификата прокси |
+| `ONESMCP_EMBEDDINGS_TLS_VERIFY` | `1` | `0` — отключить проверку сертификата (не рекомендуется) |
 | `ONESMCP_EMBEDDINGS_TIMEOUT` | `3600` | timeout локального гибридного расчёта, с |
 | `ONESMCP_BUSY_RETRY_SECONDS` | `20` | бюджет ожидания занятого звена; нечисловое значение → умолчание |
 | `ONESMCP_GW_HOST` / `ONESMCP_GW_PORT` | `0.0.0.0` / `60180` | адрес и порт гейтвея |
@@ -268,7 +318,7 @@ create`, загрузка артефактов `uv build`. Откат — уст
 же командой `uv tool install --force --from ...@<тег>`, затем перезапуск службы.
 
 Текущие релизы:
-`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.5` и
+`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.6` и
 `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8`.
 
 CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на

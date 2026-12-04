@@ -43,8 +43,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Оставлен для совместимости импортов старой конфигурации; цель теперь задаётся
-# переменными ROUTERAI_* и в маршрутизации не участвует.
+# Адрес первого звена по умолчанию; переопределяется ONESMCP_EMBEDDINGS_TARGET
+# (допустимы https, путь-префикс и Basic-авторизация).
 DEFAULT_TARGET = "http://onesmcp-embeddings:60174"
 
 
