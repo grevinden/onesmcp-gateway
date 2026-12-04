@@ -76,7 +76,7 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
    `ROUTERAI_MCP_TOKEN` — только аналитику `routerai__*`. Значения никуда не
    записываем.
 
-3. Проверить hosts-алиас machines-помощника (права администратора): в
+3. Проверить hosts-алиас машины-помощника (права администратора): в
    `%WINDIR%\System32\drivers\etc\hosts` должна быть строка
    `<IP tower> onesmcp-embeddings`, затем `ipconfig /flushdns`. Имя важно: оно
    совпадает с адресом по умолчанию `http://onesmcp-embeddings:60174`.
@@ -107,12 +107,12 @@ uv tool install --force --from \
   onesmcp-embeddings-linux
 ```
 
-Юнит `onesmcp-embeddings.service` лежит в репозитории службы. Для
-`loginctl --user` включите `loginctl enable-linger "$USER"`. Веса `BAAI/bge-m3`
+Юнит `onesmcp-embeddings.service` лежит в репозитории службы. Чтобы он работал
+без входа в сессию, включите `loginctl enable-linger "$USER"`. Веса `BAAI/bge-m3`
 и `BAAI/bge-reranker-v2-m3` служба скачивает сама при первом старте
 (`ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`), прогресс виден в `/stats` и на дашборде.
 По умолчанию слушает `127.0.0.1:60174`; для доступа из Windows задайте
-`ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и **закройте port фаерволом** — авторизации у
+`ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и **закройте порт фаерволом** — авторизации у
 службы нет. Альтернатива — Docker из GHCR:
 `ghcr.io/grevinden/onesmcp-embeddings:0.1.8`.
 
