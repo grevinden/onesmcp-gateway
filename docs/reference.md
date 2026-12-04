@@ -1,6 +1,6 @@
 # Справочник
 
-Полные таблицы настроек, полей состояния и команд. Для первого запуска они не нужны — начните с [README](../README.md).
+Полные таблицы настроек, полей состояния и команд. Для первого запуска они не нужны — начните с [README](../README.md). Для переноса на другую машину — [HANDOVER.md](HANDOVER.md), история разбора — [EMBEDDINGS_REPORT.md](EMBEDDINGS_REPORT.md).
 
 ## Ключи и каналы
 
@@ -47,15 +47,19 @@ tower — только подсказка: ошибка самого запро�
 ## Машина-помощник (tower)
 
 tower — Linux-машина с GPU, на которой запущена служба `onesmcp-embeddings`
-(репозиторий `grevinden/onesmcp-embeddings`, актуальная версия 0.1.5). Это клон расчётной
+(репозиторий `grevinden/onesmcp-embeddings`, актуальная версия 0.1.8). Это клон расчётной
 части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
 `/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
 моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
 В 0.1.3–0.1.5 добавлены OpenAI-совместимые `/v1/embeddings` и `/v1/models`,
 Docker-образ (CUDA 13, GHCR), дашборд с `/metrics`, автозагрузка моделей с
-прогрессом и экономная загрузка файлов моделей (без лишних ~2.27 ГБ).
+прогрессом и экономная загрузка файлов моделей (без лишних ~2.27 ГБ). В 0.1.6–0.1.8
+добавлены коды отказов, повтор прогрева и текущие параметры модели: `/stats` и
+`/metrics` отдают `model_parameters`, `/v1/models` — `context_length` (8192),
+`dimensions` (1024), `device`, `fp16`, `role` и `parameters`, дашборд показывает
+панель «Параметры модели».
 
-Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 onesmcp-embeddings-linux`,
+Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 onesmcp-embeddings-linux`,
 systemd-юнит `onesmcp-embeddings.service` из того же репозитория. Слушает
 `127.0.0.1:60174`; для доступа по сети — `ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и
 ограничение порта фаерволом (авторизации нет). Проверка — `GET /stats`:
@@ -79,6 +83,7 @@ systemd-юнит `onesmcp-embeddings.service` из того же репозит�
 | `ROUTERAI_MCP_TIMEOUT` | `300` | таймаут вызова MCP, с |
 | `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
 | `ONESMCP_EMBEDDINGS_TIMEOUT` | `3600` | таймаут локального гибридного расчёта, с |
+| `ONESMCP_BUSY_RETRY_SECONDS` | `20` | бюджет ожидания занятого звена, с; нечисловое значение → умолчание |
 | `ONESMCP_GW_HOST` | `0.0.0.0` | адрес прослушивания |
 | `ONESMCP_GW_PORT` | `60180` | порт гейтвея |
 | `ONESMCP_DESKTOP_DB` | `%APPDATA%\ru.onesmcp.desktop\state.db` | БД настроек десктопа |
@@ -121,6 +126,7 @@ systemd-юнит `onesmcp-embeddings.service` из того же репозит�
 | `embeddings_redirect.provider` | звенья цепочки, счётчики, фолбэки |
 | `embeddings_redirect.provider.by_tier` | сколько успешных вызовов на каждом звене |
 | `embeddings_redirect.provider.fallbacks` | сколько раз звено отказало и запрос ушёл дальше |
+| `embeddings_redirect.provider.busy_retries` | сколько раз запрос дождался занятого звена (`Retry-After`) |
 | `embeddings_redirect.provider.last_fallback` | последний отказ и его причина |
 | `embeddings_redirect.packets_in`, `packets_out`, `own_packets` | счётчики перехвата |
 | `embeddings_redirect.pids`, `last_pid` | процессы, чьи запросы перехвачены |

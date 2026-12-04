@@ -2,11 +2,18 @@
 
 Один MCP-адрес для всех локальных служб one-s-mcp и расчёт эмбеддингов на своей GPU-службе (tower), через RouterAI или локально. Работает на Windows как служба с автозапуском.
 
+## Перенос на другую систему
+
+Полная инструкция — [`docs/HANDOVER.md`](docs/HANDOVER.md): версии и релизы
+обоих репозиториев, переменные окружения, порядок установки служб, приёмка и
+список устаревших файлов, которые не нужно копировать. История разбора — в
+[`docs/EMBEDDINGS_REPORT.md`](docs/EMBEDDINGS_REPORT.md).
+
 ## Что это
 
 one-s-mcp поднимает на машине десяток служб, и каждая слушает только `127.0.0.1`. Агенту из локальной сети к ним не подключиться. Вдобавок супервизор one-s-mcp жёстко прописывает службам `ONESMCP_EMBEDDINGS_URL=http://127.0.0.1:<port_embeddings>`: переменные окружения и `.env` перезаписываются, а правка `.pyd` ломает проверку целостности приложения.
 
-Гейтвей закрывает обе задачи: публикует один MCP-сервер на все интерфейсы машины и перехватывает локальный порт эмбеддингов, отдавая расчёт выбранному провайдеру. Файлы one-s-mcp не меняются, локальный порт не занимается.
+Гейтвей закрывает обе задачи: публикует один MCP-сервер на все интерфейсы машины и перехватывает локальный порт эмбеддингов, отдавая расчёт цепочке tower → RouterAI → локальная служба. Файлы one-s-mcp не меняются, локальный порт не занимается.
 
 ```mermaid
 flowchart LR
@@ -90,10 +97,13 @@ tower — отдельная Linux-машина с видеокартой, на 
 | `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
 | `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
 
-Ставится на Linux с Python 3.11+ и GPU (актуальная версия — `v0.1.5`: к протоколу расчета добавлены OpenAI-совместимые `/v1/embeddings` и `/v1/models`, Docker-образ CUDA 13 в GHCR и дашборд с `/metrics`):
+Ставится на Linux с Python 3.11+ и GPU (актуальная версия — `v0.1.8`: контекст
+8192 токена по умолчанию, текущие параметры модели в `/stats`, `/v1/models` и на
+дашборде, OpenAI-совместимые `/v1/embeddings` и `/v1/models`, Docker-образ CUDA 13
+в GHCR и дашборд с `/metrics`):
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
     onesmcp-embeddings-linux
 ```
 
@@ -112,8 +122,11 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 curl -s http://onesmcp-embeddings:60174/stats
 ```
 
-Ожидаемо: `"model_loaded":true`, `"reranker_loaded":true`, `"device":"cuda"`,
-`"model_name":"BAAI/bge-m3"`. Пока tower отвечает, все три расчёта — dense,
+Ожидаемо: `"version":"0.1.8"`, `"model_loaded":true`, `"reranker_loaded":true`,
+`"device":"cuda"`, `"model_name":"BAAI/bge-m3"` и блок `model_parameters`
+(`context_length=8192`, `embedding_dimensions=1024`, `fp16`, реранкер). `GET
+/v1/models` отдаёт те же параметры в карточках моделей, а дашборд `http://tower:60174/`
+показывает их панелью «Параметры модели». Пока tower отвечает, все три расчёта — dense,
 sparse (BM25) и rerank — идут на него, и это бесплатно. Поиск, слияние выдачи и
 базы остаются на Windows: tower считает только векторы и оценки.
 
@@ -128,7 +141,7 @@ sparse (BM25) и rerank — идут на него, и это бесплатно
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.0 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.4 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 
@@ -375,6 +388,7 @@ Get-WinEvent -LogName Application -MaxEvents 20 |
 | `ROUTERAI_API_KEY` | — | ключ OpenAI-совместимого API (`sk-...`) |
 | `ROUTERAI_MCP_TOKEN` | — | токен MCP-сервера (`rmcp-...`) |
 | `ONESMCP_EMBEDDINGS_TARGET` | `http://onesmcp-embeddings:60174` | адрес машины-помощника (tower), первого звена цепочки |
+| `ONESMCP_BUSY_RETRY_SECONDS` | `20` | бюджет ожидания занятого звена (503 с `Retry-After`), с |
 | `ONESMCP_GW_HOST` / `ONESMCP_GW_PORT` | `0.0.0.0` / `60180` | адрес и порт гейтвея |
 
 Порядок звеньев фиксирован: tower → RouterAI → локальная служба. Отдельной
@@ -404,7 +418,9 @@ uv build
 - `src/onesmcp_gateway/winservice.py` — Windows-служба и её CLI;
 - `src/onesmcp_gateway/bootstrap.py` — диагностика целостности бинарников one-s-mcp;
 - `tests/` — тесты конфигурации, HTTP-роутера и запрета платных инструментов;
-- `verify.py` — приёмка через LAN-адрес.
+- `docs/HANDOVER.md` — перенос на другую систему; `docs/EMBEDDINGS_REPORT.md` — история разбора; `docs/reference.md` — справка;
+- `tools/verify_gpu.py` — сквозная проверка GPU-трафика от PID `codemetadata`;
+- `verify.py` — приёмка через MCP, включая запрет платного вызова;
 
 ## Лицензия
 

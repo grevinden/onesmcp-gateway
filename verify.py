@@ -6,7 +6,7 @@ import json
 import sys
 import urllib.request
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "10.1.30.34"
+HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 60180
 URL = f"http://{HOST}:{PORT}/mcp"
 HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -63,12 +63,16 @@ for base in report["bases"]:
     providers = [p["service"] for p in base["services"] if p["available"]]
     print(f"  {base['slug']:<24} active={base['active']!s:<5} служб={len(providers)}")
 
+# Явно заданный базовый slug или первая активная база — чтобы скрипт переносился.
+base_slug = sys.argv[3] if len(sys.argv) > 3 else str(report["active_base"])
+print(f"проверяем базу: {base_slug}")
+
 # Вызов против НЕактивной базы: stands tool, который возвращает список групп.
 answer = rpc(
     "tools/call",
     {
         "name": "standards__list_groups",
-        "arguments": {"base": "ut-11-6-1-59"},
+        "arguments": {"base": base_slug},
     },
 )["result"]
 print("standards__list_groups base=ut-11:", text(answer)[:300].replace("\n", " "))
