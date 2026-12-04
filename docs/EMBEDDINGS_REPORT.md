@@ -3,7 +3,9 @@
 > Консолидация отчёта вынесена в репозиторий gateway как `docs/EMBEDDINGS_REPORT.md`.
 > Актуальная инструкция по переносу — [`docs/HANDOVER.md`](HANDOVER.md).
 > Ниже сохранена история разбора, а разделы 6.1–6.3 описывают текущее
-> состояние 0.5.x/0.1.8.
+> состояние 0.5.x/0.1.8. С 2026-12-04 первое звено — контейнер на `192.168.1.99`
+> (алиасы `onesmcp-embeddings`, `nas`, `nas.local`); все упоминания
+> `192.168.1.90` ниже — история прежней машины.
 
 Задача звучала просто: перестать жечь процессор ноутбука на эмбеддингах и реранке и считать их либо на своей машине с видеокартой, либо в облаке. Всё, что ниже, — результат разбора установки one-s-mcp 1.2.5 на рабочей машине: кода, текстовых строк в бинарниках, процессов и `state.db`, плюс проверки на тестовой машине. Официальную документацию one-s-mcp я не читал, а код `mitmproxy` и `mitmproxy_rs` разбирал через cix и проверял на практике.
 
@@ -181,7 +183,8 @@ netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=60174 co
                            desktop выбирает новые порты
 ```
 
-Текущее состояние тестовой машины: служба на tower поднята, `GET /stats` отдаёт `{"model_loaded":true,"reranker_loaded":true,"device":"cuda",...}`, оба формата `/rerank` работают. `tower.local` резолвится в `192.168.1.90` (ping 3–4 мс).
+**Состояние на момент разведки (история):** служба на прежней машине была
+поднята, `GET /stats` отдавал `{"model_loaded":true,"reranker_loaded":true,"device":"cuda",...}`, оба формата `/rerank` работали. `tower.local` тогда резолвился в `192.168.1.90`. Сейчас первое звено — контейнер на `192.168.1.99`, алиас `onesmcp-embeddings` обновлён соответствующим образом.
 
 **Важное наблюдение.** Если правило Port Proxy висит на порту, который desktop пытается занять при старте, desktop видит порт занятым и **заново выбирает порты** служб. Зафиксировал это дважды: порты уходили с `60166–60176` на `64378–64388`, а порт эмбеддингов отдельно перескакивал на `58682`. После этого супервизор выставляет службам новый `ONESMCP_EMBEDDINGS_URL`, и трафик снова идёт на локальный CPU-эмбеддинг, а не на GPU. Статический portproxy поэтому неприменим: он сам провоцирует смену портов.
 
@@ -189,7 +192,7 @@ netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=60174 co
 
 Все изменения патча я откатил из бэкапов `patched/*.bak`, тогда же очистил hosts и перезапустил desktop обычным путём — службы снова заработали. Позже в hosts остался только рабочий алиас `onesmcp-embeddings` (см. ниже). В gateway `bootstrap.py` теперь только диагностика: файлы приложения он не меняет.
 
-По просьбе пользователя hosts-алиас назван как репозиторий — `onesmcp-embeddings`. В `C:\Windows\System32\drivers\etc\hosts` добавлена строка `192.168.1.90 onesmcp-embeddings`, DNS сброшен (`ipconfig /flushdns`). Именно это имя теперь используется как цель проброса.
+По просьбе пользователя hosts-алиас назван как репозиторий — `onesmcp-embeddings`. Тогда в `C:\Windows\System32\drivers\etc\hosts` была добавлена строка `192.168.1.90 onesmcp-embeddings`, DNS сброшен (`ipconfig /flushdns`). Сейчас запись обновлена: `192.168.1.99 onesmcp-embeddings nas nas.local`. Именно имя `onesmcp-embeddings` используется как цель первого звена.
 
 ### 5.3 Рабочее решение: mitmproxy как библиотека
 
@@ -283,7 +286,7 @@ netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=60174 co
 - На момент 0.4.0 приёмка через работающую службу: `/health` вернул `200` с `provider=routerai` и `routerai_mcp.connected=true`; `verify_both_channels.py` показал 9 аналитических `routerai__*`, успешный `get_balance`, semantic search через `codemetadata__search_code_by_meaning`, блокировку платного `send_message`, счётчики `requests 0→2`, `embeddings 0→1`, `rerank 0→1`, `errors=0`.
 - После релиза прогнал код через `ruff`: нашлось 44 замечания, из них реальные — ссылка на неимпортированное имя в аннотации провайдера и мягкая конвертация `bulk` (`bool("false")` считалось бы индексацией). Всё исправлено коммитом `a37a308`: `bulk` теперь проверяется строго, как в оригинальном `protocol.parse_encode`, неиспользуемые импорты убраны, стиль вычищен. Тестов стало 20.
 - Переиндексация ещё не начиналась: всё подготовлено, наблюдаемость за `indexing`/`search` встроена и покрыта тестом на пакетную индексацию в работе.
-- Исторический релиз gateway v0.4.0: `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.4.0`. Текущий — v0.5.4.
+- Исторический релиз gateway v0.4.0: `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.4.0`. Текущий — v0.5.5.
 - Правил `netsh portproxy` не осталось. Файлы one-s-mcp не изменены (`OLD>0`, `NEW=0`), desktop работает без ошибок целостности.
 
 ### 6.1 Цепочка 0.5.x: любая ошибка звена передаёт запрос следующему
@@ -314,7 +317,14 @@ netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=60174 co
 
 ## 7. Что осталось
 
-1. **Служба на башне пока 0.1.5**: `http://onesmcp-embeddings:60174` отвечает, `model_loaded=true`, `device=cuda`, и весь расчёт идёт на ней (`/stats` через перехват — `tier=tower`). Но теги `v0.1.6`, `v0.1.7` и `v0.1.8` (коды отказов, `Retry-After`, версия и повтор прогрева в `/stats`, параметры модели, `/metrics?buckets=`) запушены в `origin/main`, а на tower развёрнута прежняя версия. SSH-ключа на этом хосте нет (`~/.ssh` отсутствует), поэтому обновление `onesmcp-embeddings.service` на `192.168.1.90` выполняет пользователь: `uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 onesmcp-embeddings-linux` (или обновление Docker-образа из GHCR) и перезапуск службы.
+1. **Служба живёт на `192.168.1.99` в контейнере.** Прежняя башня
+   `192.168.1.90` больше не используется; обновление контейнера пользователь
+   делает вручную из собранного образа последней версии, SSH с рабочей машины
+   отсутствует. Живая проверка через алиас `onesmcp-embeddings`: `/stats` —
+   `version=0.1.8`, `model_loaded=true`, `device=cuda`,
+   `model_parameters.context_length=8192`; `/v1/models` — карточки с
+   `context_length`, `dimensions`, `device`, `fp16`, `role` и `parameters`.
+   hosts-запись: `192.168.1.99 onesmcp-embeddings nas nas.local`.
 2. Цепочка фиксирована и режимов не имеет: tower → RouterAI → локальная служба. `ONESMCP_EMBEDDINGS_TARGET` задаёт адрес tower, `ONESMCP_EMBEDDINGS_TIMEOUT` — срок расчёта, `ONESMCP_BUSY_RETRY_SECONDS` — бюджет ожидания занятого звена (0.5.3). Локальная служба участвует и как последнее звено, и как источник sparse-весов при dense от RouterAI; отключить BM25 нельзя — при недоступности будет явная ошибка `sparse_unavailable`.
 3. Автозапуск теперь через службу `onesmcp-gateway`, старая задача планировщика отключена. Настройки хоста, порта и провайдера читаются из переменных окружения службы, поэтому меняются перезапуском службы, без переустановки. Токены находятся в системном окружении, которое видит `LocalSystem`.
 4. Если гейтвей когда-нибудь перенесут на Linux/macOS, понадобится соответствующий бэкенд mitmproxy для локального порта (на Windows используется готовый WinDivert-путь); MCP-прокси и RouterAI-провайдер кроссплатформенны.
@@ -328,9 +338,9 @@ netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=60174 co
 | Проект | Репозиторий | Релиз | Установка |
 |---|---|---|---|
 | GPU-служба эмбеддингов (запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `v0.1.8` | `uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 onesmcp-embeddings-linux` |
-| Gateway, локальный провайдер, RouterAI, MCP-прокси и служба Windows | `https://github.com/grevinden/onesmcp-gateway` | `v0.5.4` | `uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.4 onesmcp-gateway --host 0.0.0.0 --port 60180` |
+| Gateway, локальный провайдер, RouterAI, MCP-прокси и служба Windows | `https://github.com/grevinden/onesmcp-gateway` | `v0.5.5` | `uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.5 onesmcp-gateway --host 0.0.0.0 --port 60180` |
 
-В gateway-репозитории есть `README.md`, `CHANGELOG.md`, `LICENSE` (MIT), `.gitignore`, `uv.lock`, `tests/` (29 тестов, включая живые проверки tower, RouterAI, локальной службы, перехвата, сквозного провала звеньев и MCP) и релиз с wheel/sdist. В репозитории службы — 44 теста, включая проверку повторного прогрева, нелипкого отказа реранкера и текущих параметров модели. Оба репозитория созданы и запушены через `gh`, рабочие деревья чистые. Текущие релизы: `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.4` и `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8`.
+В gateway-репозитории есть `README.md`, `CHANGELOG.md`, `LICENSE` (MIT), `.gitignore`, `uv.lock`, `tests/` (29 тестов, включая живые проверки tower, RouterAI, локальной службы, перехвата, сквозного провала звеньев и MCP) и релиз с wheel/sdist. В репозитории службы — 44 теста, включая проверку повторного прогрева, нелипкого отказа реранкера и текущих параметров модели. Оба репозитория созданы и запушены через `gh`, рабочие деревья чистые. Текущие релизы: `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.5` и `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8`.
 
 Инструкция по переносу на другую систему и список файлов, которые **не** нужно
 копировать из рабочей папки, — в [`docs/HANDOVER.md`](HANDOVER.md).

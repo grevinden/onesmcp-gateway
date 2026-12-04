@@ -13,8 +13,8 @@
 
 | Что | Где | Версия | Релиз |
 |---|---|---|---|
-| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.4` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.4` |
-| GPU-служба эмбеддингов (tower и локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.8` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8` |
+| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.5` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.5` |
+| GPU-служба эмбеддингов (контейнер на `192.168.1.99`, локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.8` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8` |
 | История и полный разбор задачи | [EMBEDDINGS_REPORT.md](EMBEDDINGS_REPORT.md) (копия отчёта из рабочей папки, обновлена) | — | лежит в репозитории gateway |
 | Настоящая справка по настройкам | [reference.md](reference.md), `README.md` обоих репозиториев | — | — |
 
@@ -39,6 +39,10 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
         ├─ 2. RouterAI     /v1/embeddings, /v1/rerank (платно, только dense+rerank)
         └─ 3. локальная служба на этой машине        (медленно, но всегда; источник BM25)
 ```
+
+`tower` в схемах, поле `tier` и замысел `ONESMCP_EMBEDDINGS_TARGET` — логические
+имена первого звена. Физически это контейнер на `192.168.1.99`; адрес задан
+записью `hosts` `onesmcp-embeddings`, код менять не нужно.
 
 Правила, которые нельзя терять при переносе:
 
@@ -78,8 +82,10 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
 
 3. Проверить hosts-алиас машины-помощника (права администратора): в
    `%WINDIR%\System32\drivers\etc\hosts` должна быть строка
-   `<IP tower> onesmcp-embeddings`, затем `ipconfig /flushdns`. Имя важно: оно
-   совпадает с адресом по умолчанию `http://onesmcp-embeddings:60174`.
+   `192.168.1.99 onesmcp-embeddings nas nas.local`, затем `ipconfig /flushdns`.
+   Имя `onesmcp-embeddings` важно: оно совпадает с адресом по умолчанию
+   `http://onesmcp-embeddings:60174`. Старый адрес `192.168.1.90` больше не
+   используется — служба теперь контейнер на `192.168.1.99`.
 4. Установить и запустить службу:
 
    ```powershell
@@ -95,10 +101,25 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
 5. Старая задача планировщика `one-s-mcp-gateway` должна быть отключена, иначе
    поднимутся две копии гейтвея.
 
-### 3.2 Linux: машина-помощник (tower)
+### 3.2 Сервер с GPU: контейнер на `192.168.1.99`
 
-Нужны Linux + NVIDIA GPU + Python 3.11+. Рекомендуемый способ — тот же тег, что
-и в репозитории:
+Первое звено цепочки — не башня со старым адресом `192.168.1.90`, а сервер
+`192.168.1.99` (в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`). Служба
+`onesmcp-embeddings` работает там **контейнером**; пользователь обновляет его
+вручную из собранного образа последней версии (`v0.1.8`), доступа по SSH с
+рабочей Windows-машины нет. Gateway не участвует в обновлении: он каждый запрос
+проверяет адрес из `ONESMCP_EMBEDDINGS_TARGET` и видит новую версию без
+перезапуска.
+
+Образ публикуется в GHCR как `ghcr.io/grevinden/onesmcp-embeddings:0.1.8`
+(исходник — `https://github.com/grevinden/onesmcp-embeddings@v0.1.8`). После
+ручной замены образа проверьте, что контейнер слушает `0.0.0.0:60174` и что
+порт открыт только для доверенных адресов: у службы нет авторизации. Веса
+`BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3` скачиваются при первом старте в
+`HF_HOME`, прогресс виден в `/stats` и на дашборде.
+
+Если сервер разворачивается заново не из образа, а из репозитория, допустим
+обычный запуск из исходников:
 
 ```bash
 export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
@@ -107,14 +128,8 @@ uv tool install --force --from \
   onesmcp-embeddings-linux
 ```
 
-Юнит `onesmcp-embeddings.service` лежит в репозитории службы. Чтобы он работал
-без входа в сессию, включите `loginctl enable-linger "$USER"`. Веса `BAAI/bge-m3`
-и `BAAI/bge-reranker-v2-m3` служба скачивает сама при первом старте
-(`ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`), прогресс виден в `/stats` и на дашборде.
-По умолчанию слушает `127.0.0.1:60174`; для доступа из Windows задайте
-`ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и **закройте порт фаерволом** — авторизации у
-службы нет. Альтернатива — Docker из GHCR:
-`ghcr.io/grevinden/onesmcp-embeddings:0.1.8`.
+Юнит `onesmcp-embeddings.service` лежит в репозитории службы; для работы без
+входа в сессию включите `loginctl enable-linger "$USER"`.
 
 ## 4. Переменные окружения
 
@@ -189,6 +204,12 @@ curl -s http://127.0.0.1:60174/v1/models
 #   role=embedding/reranker, context_length=8192/1024, dimensions=1024, parameters={...}
 ```
 
+Живая проверка на `192.168.1.99` после обновления образа: `/stats` вернул
+`version=0.1.8`, `device=cuda`, `model_loaded=true`, `context_length=8192`;
+`/v1/models` — `context_length=8192`, `dimensions=1024`, `device=cuda`,
+`fp16=true`, `role=embedding` у эмбеддера и `role=reranker` у переоценщика.
+Это и есть признак того, что контейнер обновлён с последней версии.
+
 Открыть дашборд `http://<tower>:60174/` — панель «Параметры модели» показывает
 те же значения, что `/stats`. Тесты службы:
 `uv run --extra dev pytest` в клоне `onesmcp-embeddings` (44 теста).
@@ -217,10 +238,13 @@ curl -s http://127.0.0.1:60174/v1/models
 
 ## 7. Известное состояние и ограничения
 
-- **Tower работает на 0.1.5.** Тег `v0.1.8` запушен, но обновление службы на
-  `192.168.1.90` требует доступа к машине; с этого хоста SSH-ключа нет. Пока
-  параметры модели в `/v1/models` и дашборде будут прежними — выполните
-  команду из раздела 3.2 и перезапустите службу.
+- **Служба живёт на `192.168.1.99` в контейнере.** Старый адрес `192.168.1.90`
+  и «башня» как место установки больше не актуальны; gateway обращается по
+  алиасу `onesmcp-embeddings` из `hosts`. Обновление контейнера выполняет
+  пользователь вручную из собранного образа последней версии, SSH с рабочей
+  машины отсутствует. Проверено вживую: `/stats` — `version=0.1.8`,
+  `device=cuda`, `model_loaded=true`, `model_parameters.context_length=8192`;
+  `/v1/models` отдаёт параметры в карточках.
 - **Desktop не запущен.** Все службы в `/health` могут быть `online:false`,
   локальное последнее звено эмбеддингов недоступно; 2 живых теста gateway в
   таком состоянии пропускаются. Это не ломает расчёт через tower/RouterAI.
@@ -244,7 +268,7 @@ create`, загрузка артефактов `uv build`. Откат — уст
 же командой `uv tool install --force --from ...@<тег>`, затем перезапуск службы.
 
 Текущие релизы:
-`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.4` и
+`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.5` и
 `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.8`.
 
 CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на

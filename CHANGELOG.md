@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.5
+
+- Уточнено текущее размещение первого звена: служба живёт не на старой башне
+  `192.168.1.90`, а в контейнере на `192.168.1.99` (алиасы `onesmcp-embeddings`,
+  `nas`, `nas.local` в `hosts`). Обновление контейнера пользователь выполняет
+  вручную из собранного образа последней версии; SSH с рабочей машины нет.
+- Живая проверка зафиксирована в документации: `/stats` на `onesmcp-embeddings`
+  вернул `version=0.1.8`, `device=cuda`, `model_loaded=true`,
+  `model_parameters.context_length=8192`, `/v1/models` — параметры в карточках.
+- `README.md`, `docs/reference.md`, `docs/HANDOVER.md` и
+  `docs/EMBEDDINGS_REPORT.md` приведены к новому адресу; старые упоминания
+  `192.168.1.90` помечены как история. Тип `tower` в цепочке и переменная
+  `ONESMCP_EMBEDDINGS_TARGET` не менялись — адрес задаётся `hosts`.
+
 ## 0.5.4
 
 - Добавлен [`docs/HANDOVER.md`](docs/HANDOVER.md) — единая инструкция по

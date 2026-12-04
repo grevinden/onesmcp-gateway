@@ -84,11 +84,15 @@ RouterAI не возвращает разреженные веса bge-m3: в Op
 
 ### Машина-помощник (tower)
 
-tower — отдельная Linux-машина с видеокартой, на которой запущена служба
-`onesmcp-embeddings` из проекта
-[onesmcp-embeddings](https://github.com/grevinden/onesmcp-embeddings). Это не
-вторая установка one-s-mcp и не второй гейтвей: только HTTP-служба расчёта,
-которая говорит тем же протоколом, что встроенная `mcp_embeddings`.
+tower — логическое имя первого звена цепочки. Сейчас это сервер `192.168.1.99`
+(в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`), на котором служба
+`onesmcp-embeddings` работает контейнером. Пользователь обновляет контейнер
+вручную из собранного образа последней версии; SSH с рабочей машины нет.
+Gateway обращается по алиасу `onesmcp-embeddings` и подхватывает новую версию
+без перезапуска.
+
+Служба — не вторая установка one-s-mcp и не второй гейтвей: только HTTP-служба
+расчёта, которая говорит тем же протоколом, что встроенная `mcp_embeddings`.
 
 | Роут | Что считает |
 |---|---|
@@ -97,10 +101,11 @@ tower — отдельная Linux-машина с видеокартой, на 
 | `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
 | `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
 
-Ставится на Linux с Python 3.11+ и GPU (актуальная версия — `v0.1.8`: контекст
-8192 токена по умолчанию, текущие параметры модели в `/stats`, `/v1/models` и на
-дашборде, OpenAI-совместимые `/v1/embeddings` и `/v1/models`, Docker-образ CUDA 13
-в GHCR и дашборд с `/metrics`):
+Актуальная версия — `v0.1.8`: контекст 8192 токена по умолчанию, текущие
+параметры модели в `/stats`, `/v1/models` и на дашборде, OpenAI-совместимые
+`/v1/embeddings` и `/v1/models`, дашборд с `/metrics`. Рабочий сервер обновляется
+из образа `ghcr.io/grevinden/onesmcp-embeddings:0.1.8` (CUDA 13) вручную. Если
+сервер поднимается заново из исходников, допустим запуск пакетом:
 
 ```bash
 uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
@@ -109,13 +114,13 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 
 Готовый юнит systemd — `onesmcp-embeddings.service` в том же репозитории. Для
 автозапуска без входа в сессию: `loginctl enable-linger "$USER"`. По умолчанию
-служба слушает `127.0.0.1:60174`; чтобы гейтвей видел её по сети, задайте
-`ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и ограничьте порт `60174` доверенными
-адресами — авторизации у службы нет. Модели скачиваются при первом старте в
-`HF_HOME` (по умолчанию `~/.cache/huggingface`).
+служба слушает `127.0.0.1:60174`; контейнер на `192.168.1.99` должен слушать
+`0.0.0.0:60174`, а порт нужно ограничить доверенными адресами — авторизации у
+службы нет. Модели скачиваются при первом старте в `HF_HOME` (по умолчанию
+`~/.cache/huggingface`).
 
-На Windows имя `onesmcp-embeddings` должно резолвиться в адрес tower (запись в
-`hosts` или DNS): по умолчанию гейтвей ходит на
+На Windows имя `onesmcp-embeddings` должно резолвиться в `192.168.1.99` (запись в
+`hosts`: `192.168.1.99 onesmcp-embeddings nas nas.local`): по умолчанию гейтвей ходит на
 `http://onesmcp-embeddings:60174`. Проверка:
 
 ```bash
@@ -141,7 +146,7 @@ sparse (BM25) и rerank — идут на него, и это бесплатно
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.4 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.5 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 

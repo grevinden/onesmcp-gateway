@@ -46,8 +46,11 @@ tower — только подсказка: ошибка самого запро�
 
 ## Машина-помощник (tower)
 
-tower — Linux-машина с GPU, на которой запущена служба `onesmcp-embeddings`
-(репозиторий `grevinden/onesmcp-embeddings`, актуальная версия 0.1.8). Это клон расчётной
+tower — логическое имя первого звена. Сейчас это сервер `192.168.1.99`
+(алиасы в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`), где служба
+`onesmcp-embeddings` работает контейнером; пользователь обновляет его вручную
+из собранного образа последней версии. Репозиторий —
+`grevinden/onesmcp-embeddings`, актуальная версия 0.1.8. Это клон расчётной
 части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
 `/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
 моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
