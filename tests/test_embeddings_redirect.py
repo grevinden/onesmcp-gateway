@@ -9,16 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
+from onesmcp_gateway import embeddings_redirect
 from onesmcp_gateway.embeddings_redirect import (
     DEFAULT_TARGET,
+    PASS_HEADER,
     EmbeddingsRedirect,
     _EmbeddingHTTPServer,
     parse_target,
@@ -29,6 +33,47 @@ from onesmcp_gateway.routerai import ProviderError
 from onesmcp_gateway.routerai_mcp import RouterAIMCPConfig, RouterAIMCPProxy
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NativeStubHandler(BaseHTTPRequestHandler):
+    """Заменитель родной службы: эхом отдаёт метод, путь и тело запроса."""
+
+    def _echo(self, body: dict) -> None:
+        payload = json.dumps(
+            {"method": self.command, "path": self.path, "body": body,
+             "pass_header": self.headers.get("X-Gateway-Passthrough")}
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        self._echo(json.loads(raw.decode("utf-8")) if raw else {})
+
+    def do_GET(self) -> None:
+        self._echo({})
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return
+
+
+def _raw_request(
+    port: int, path: str, payload: dict | None, headers: dict[str, str] | None = None
+) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=data, headers=headers or {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with OPENER.open(request, timeout=5) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 class NoCallProvider:
@@ -179,6 +224,112 @@ def test_redirect_status_reads_counters_from_router(tmp_path):
     assert report["last_batch_texts"] == 3
     router.finish_batch(bulk=True)
     assert redirect.status()["busy_with"] is None
+
+
+def _serve(server: _EmbeddingHTTPServer) -> int:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server.server_address[1]
+
+
+def _stop(server: _EmbeddingHTTPServer) -> None:
+    server.shutdown()
+    server.server_close()
+
+
+def test_passthrough_header_bypasses_chain_to_native_service():
+    provider = NoCallProvider()  # цепочка не должна дёргаться вовсе
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _NativeStubHandler)
+    stub_thread = threading.Thread(target=stub.serve_forever, daemon=True)
+    stub_thread.start()
+    stub_port = stub.server_address[1]
+
+    server = _EmbeddingHTTPServer(  # type: ignore[arg-type]
+        ("127.0.0.1", 0), provider, lambda: stub_port
+    )
+    port = _serve(server)
+    try:
+        status, body = _raw_request(
+            port, "/encode", {"texts": ["проброс"]}, {PASS_HEADER: "1"}
+        )
+        assert status == 200
+        assert body["method"] == "POST" and body["path"] == "/encode"
+        assert body["body"] == {"texts": ["проброс"]}
+        # маркер проброса — внутреннее дело гейтвея, родной службе он не нужен
+        assert body["pass_header"] is None
+        assert server.passthrough_requests == 1
+        assert server.provider_calls == 0
+
+        status, body = _raw_request(port, "/stats", None, {PASS_HEADER: "1"})
+        assert status == 200
+        assert body["method"] == "GET" and body["path"] == "/stats"
+        assert server.passthrough_requests == 2
+    finally:
+        _stop(server)
+        stub.shutdown()
+        stub.server_close()
+
+
+def test_passthrough_retries_once_to_wake_native_service(monkeypatch):
+    monkeypatch.setattr(embeddings_redirect, "PASSTHROUGH_WAKE_RETRY", 0.3)
+    provider = NoCallProvider()
+    late = ThreadingHTTPServer(("127.0.0.1", 0), _NativeStubHandler)
+    # порт известен заранее, слушатель появится только после первой попытки —
+    # так супервизор десктопа поднимает родную службу по обращению
+    port_to_try = late.server_address[1]
+    server = _EmbeddingHTTPServer(  # type: ignore[arg-type]
+        ("127.0.0.1", 0), provider, lambda: port_to_try
+    )
+    port = _serve(server)
+    timer = threading.Timer(0.15, late.serve_forever)
+    timer.daemon = True
+    timer.start()
+    try:
+        status, body = _raw_request(
+            port, "/encode", {"texts": ["разбудить"]}, {PASS_HEADER: "1"}
+        )
+        assert status == 200
+        assert body["body"] == {"texts": ["разбудить"]}
+        assert server.passthrough_requests == 1
+    finally:
+        _stop(server)
+        late.shutdown()
+        late.server_close()
+
+
+def test_passthrough_without_listener_reports_502(monkeypatch):
+    monkeypatch.setattr(embeddings_redirect, "PASSTHROUGH_WAKE_RETRY", 0.05)
+    provider = NoCallProvider()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+    server = _EmbeddingHTTPServer(  # type: ignore[arg-type]
+        ("127.0.0.1", 0), provider, lambda: dead_port
+    )
+    port = _serve(server)
+    try:
+        status, body = _raw_request(
+            port, "/encode", {"texts": ["в никуда"]}, {PASS_HEADER: "1"}
+        )
+        assert status == 502
+        assert body["code"] == "upstream_unreachable"
+        assert server.passthrough_requests == 0
+    finally:
+        _stop(server)
+
+
+def test_passthrough_without_known_port_reports_503():
+    provider = NoCallProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    port = _serve(server)
+    try:
+        status, body = _raw_request(
+            port, "/encode", {"texts": ["нет порта"]}, {PASS_HEADER: "1"}
+        )
+        assert status == 503
+        assert body["code"] == "upstream_unknown"
+    finally:
+        _stop(server)
 
 
 def test_build_provider_builds_tower_router_local_chain(monkeypatch):

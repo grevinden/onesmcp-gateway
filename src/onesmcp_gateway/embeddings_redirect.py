@@ -17,6 +17,11 @@ API RouterAI:
 
 Порт берётся из ``state.db`` и перечитывается автоматически: если desktop
 перегенерирует порты, фильтр WinDivert пересоздаётся без перезапуска гейтвея.
+
+Запрос с заголовком ``X-Gateway-Passthrough`` перехват не обслуживает сам:
+гейтвей пробрасывает его на ``127.0.0.1:<port_embeddings>`` своими пакетами
+(фильтр пропускает трафик собственного PID), чем будит родную службу one-s-mcp,
+поднимаемую супервизором по обращению.
 """
 from __future__ import annotations
 
@@ -27,12 +32,15 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from .routerai import ProviderError, RouterAIProvider
 
@@ -46,6 +54,16 @@ logger = logging.getLogger(__name__)
 # Адрес первого звена по умолчанию; переопределяется ONESMCP_EMBEDDINGS_TARGET
 # (допустимы https, путь-префикс и Basic-авторизация).
 DEFAULT_TARGET = "http://onesmcp-embeddings:60174"
+
+# Разрешающий заголовок проброса: запрос с ним уходит как есть родной службе
+# one-s-mcp на port_embeddings. Пакеты самого гейтвея проходят фильтр WinDivert
+# без подмены, поэтому обращение доходит до порта и супервизор поднимает на
+#demand-службу; остальные клиенты порта по-прежнему обслуживает цепочка.
+PASS_HEADER = "X-Gateway-Passthrough"
+PASSTHROUGH_TIMEOUT = 30.0
+# Первая попытка может упереться в «порт ещё не слушается»: супервизор поднимает
+# службу по обращению, даём ей немного времени и повторяем один раз.
+PASSTHROUGH_WAKE_RETRY = 3.0
 
 
 def read_embeddings_port(state_db: Path) -> int | None:
@@ -87,6 +105,7 @@ class _EmbeddingHTTPServer(ThreadingHTTPServer):
         self.requests = 0
         self.provider_calls = 0
         self.errors = 0
+        self.passthrough_requests = 0
         self.last_error: str | None = None
         # Признаки живой индексации. В настоящей службе эмбеддингов держателя
         # замка называет сам вызвавший: bulk=True → indexing, иначе search
@@ -140,7 +159,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         logger.debug("embeddings http: " + fmt, *args)
 
-    def _read_body(self) -> dict[str, Any]:
+    def _read_raw(self) -> bytes:
         encoding = self.headers.get("Content-Encoding", "").strip().lower()
         transfer = self.headers.get("Transfer-Encoding", "").strip().lower()
         if "chunked" in transfer:
@@ -167,6 +186,10 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
                 raise ProviderError(
                     f"сжатое тело не разжалось: {exc}", code="bad_request"
                 ) from None
+        return raw
+
+    def _read_body(self) -> dict[str, Any]:
+        raw = self._read_raw()
         try:
             obj = json.loads(raw.decode("utf-8")) if raw else {}
         except (ValueError, UnicodeDecodeError) as exc:
@@ -202,7 +225,66 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _passthrough(self, body: bytes | None) -> None:
+        """Отправить запрос как есть родной службе эмбеддингов (PASS_HEADER).
+
+        Идёт от PID гейтвея — фильтр WinDivert пропускает такие пакеты без
+        подмены, обращение доходит до port_embeddings и супервизор десктопа
+        поднимает службу на-demand. Ответ отдаётся клиенту без изменений.
+        """
+        server = self.server
+        port = server.local_port()
+        if not port:
+            self._send(
+                {"error": "port_embeddings неизвестен — проброс невозможен",
+                 "code": "upstream_unknown"},
+                503,
+            )
+            return
+        target = f"http://127.0.0.1:{port}{urlsplit(self.path).path}"
+        headers: dict[str, str] = {}
+        content_type = self.headers.get("Content-Type")
+        if content_type:
+            headers["Content-Type"] = content_type
+        for attempt in (1, 2):
+            request = Request(target, data=body, headers=headers, method=self.command)
+            try:
+                with urlopen(request, timeout=PASSTHROUGH_TIMEOUT) as response:
+                    status = response.status
+                    payload = response.read()
+                    reply_type = response.headers.get(
+                        "Content-Type", "application/json; charset=utf-8"
+                    )
+            except HTTPError as exc:
+                status = exc.code
+                payload = exc.read()
+                reply_type = exc.headers.get(
+                    "Content-Type", "application/json; charset=utf-8"
+                )
+            except OSError as exc:
+                if attempt == 1:
+                    time.sleep(PASSTHROUGH_WAKE_RETRY)
+                    continue
+                self._send(
+                    {"error": f"родная служба не отвечает: {exc}",
+                     "code": "upstream_unreachable"},
+                    502,
+                )
+                return
+            break
+        with server.lock:
+            server.passthrough_requests += 1
+        logger.debug("проброс к родной службе: %s %s -> %d", self.command, target, status)
+        self.send_response(status)
+        self.send_header("Content-Type", reply_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self) -> None:
+        if self.headers.get(PASS_HEADER):
+            self._passthrough(None)
+            return
         path = urlsplit(self.path).path
         if path in {"/stats", "/health"}:
             stats = dict(self.server.provider.stats())
@@ -247,6 +329,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         return query, pairs
 
     def do_POST(self) -> None:
+        if self.headers.get(PASS_HEADER):
+            self._passthrough(self._read_raw())
+            return
         path = urlsplit(self.path).path
         server = self.server
         server.note_arrival()
@@ -508,6 +593,7 @@ class EmbeddingsRedirect:
                     "requests": router.requests,
                     "provider_calls": router.provider_calls,
                     "errors": router.errors,
+                    "passthrough_requests": router.passthrough_requests,
                     "last_error": router.last_error,
                     # Счётчики живут в HTTP-роутере: именно он видит поле bulk.
                     "busy_with": router.busy_with(),
