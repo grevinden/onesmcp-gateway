@@ -44,6 +44,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from . import __version__
 from .routerai import ProviderError, RouterAIProvider
 
 if TYPE_CHECKING:
@@ -157,7 +158,7 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
     """HTTP-часть подменённого адреса: говорит протоколом службы эмбеддингов."""
 
     protocol_version = "HTTP/1.1"
-    server_version = "onesmcp-gateway/0.2"
+    server_version = f"onesmcp-gateway/{__version__}"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         logger.debug("embeddings http: " + fmt, *args)
@@ -169,7 +170,12 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             chunks: list[bytes] = []
             while True:
                 line = self.rfile.readline().strip()
-                size = int(line.split(b";", 1)[0], 16)
+                try:
+                    size = int(line.split(b";", 1)[0], 16)
+                except ValueError:
+                    raise ProviderError(
+                        "неверная chunked-раскладка тела", code="bad_request"
+                    ) from None
                 if size == 0:
                     self.rfile.readline()
                     break
@@ -185,7 +191,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         if encoding == "gzip":
             try:
                 raw = gzip.decompress(raw)
-            except OSError as exc:
+            except (OSError, EOFError) as exc:
+                # обрезанный поток gzip.decompress отвергает EOFError'ом, а он
+                # не наследник OSError: без пары здесь прилетал 500 gateway_error
                 raise ProviderError(
                     f"сжатое тело не разжалось: {exc}", code="bad_request"
                 ) from None
@@ -245,6 +253,9 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             )
             return
         target = f"http://127.0.0.1:{port}{urlsplit(self.path).path}"
+        query = urlsplit(self.path).query
+        if query:
+            target += f"?{query}"
         headers: dict[str, str] = {}
         content_type = self.headers.get("Content-Type")
         if content_type:
@@ -333,7 +344,17 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.headers.get(PASS_HEADER):
-            self._passthrough(self._read_raw())
+            # тело читаем до разбора веток, поэтому отказ чтения обязан получить
+            # тот же 400, что и штатный путь, а не оборвать соединение трейсбеком
+            try:
+                raw = self._read_raw()
+            except ProviderError as exc:
+                self.server.errors += 1
+                self.server.last_error = str(exc)
+                status = 400 if exc.code == "bad_request" else 503
+                self._send({"error": str(exc), "code": exc.code}, status)
+                return
+            self._passthrough(raw)
             return
         path = urlsplit(self.path).path
         server = self.server

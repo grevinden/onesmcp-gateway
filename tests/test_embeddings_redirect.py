@@ -271,19 +271,42 @@ def test_passthrough_header_bypasses_chain_to_native_service():
 
 
 def test_passthrough_retries_once_to_wake_native_service(monkeypatch):
-    monkeypatch.setattr(embeddings_redirect, "PASSTHROUGH_WAKE_RETRY", 0.3)
+    """Первая попытка падает ConnectionRefusedError — ретрай после паузы доходит.
+
+    Отказ эмулируется на urlopen: на этой машине connect в закрытый loopback-порт
+    отвечает RST только через ~2 с, и тест «позднего слушателя» проскакивал мимо
+    ретрая — спящий SYN успевал подключиться к поднявшейся заглушке.
+    """
     provider = NoCallProvider()
-    late = ThreadingHTTPServer(("127.0.0.1", 0), _NativeStubHandler)
-    # порт известен заранее, слушатель появится только после первой попытки —
-    # так супервизор десктопа поднимает родную службу по обращению
-    port_to_try = late.server_address[1]
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _NativeStubHandler)
+    stub_thread = threading.Thread(target=stub.serve_forever, daemon=True)
+    stub_thread.start()
+    stub_port = stub.server_address[1]
+
+    monkeypatch.setattr(embeddings_redirect, "PASSTHROUGH_WAKE_RETRY", 0.1)
+    slept: list[float] = []
+    real_sleep = embeddings_redirect.time.sleep
+
+    def spy(delay: float) -> None:
+        slept.append(delay)
+        real_sleep(delay)
+
+    monkeypatch.setattr(embeddings_redirect.time, "sleep", spy)
+    real_urlopen = embeddings_redirect.urlopen
+    attempts: list[str] = []
+
+    def flaky(request, **kwargs):
+        attempts.append(request.full_url)
+        if len(attempts) == 1:
+            raise ConnectionRefusedError(10061, "Подключение не установлено")
+        return real_urlopen(request, **kwargs)
+
+    monkeypatch.setattr(embeddings_redirect, "urlopen", flaky)
+
     server = _EmbeddingHTTPServer(  # type: ignore[arg-type]
-        ("127.0.0.1", 0), provider, lambda: port_to_try
+        ("127.0.0.1", 0), provider, lambda: stub_port
     )
     port = _serve(server)
-    timer = threading.Timer(0.15, late.serve_forever)
-    timer.daemon = True
-    timer.start()
     try:
         status, body = _raw_request(
             port, "/encode", {"texts": ["разбудить"]}, {PASS_HEADER: "1"}
@@ -291,10 +314,70 @@ def test_passthrough_retries_once_to_wake_native_service(monkeypatch):
         assert status == 200
         assert body["body"] == {"texts": ["разбудить"]}
         assert server.passthrough_requests == 1
+        assert len(attempts) == 2, attempts
+        assert slept == [0.1], f"ретрай не ждал паузу: {slept}"
     finally:
         _stop(server)
-        late.shutdown()
-        late.server_close()
+        stub.shutdown()
+        stub.server_close()
+
+
+def test_passthrough_bad_gzip_body_is_400_not_broken_connection():
+    """Битое тело проброса — честный 400, а не оборванное соединение.
+
+    До 0.5.14 ProviderError из чтения тела пробросной ветки вылетал мимо
+    try/except: клиент получал ECONNRESET и трейсбек в журнале.
+    """
+    provider = NoCallProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: 1)  # type: ignore[arg-type]
+    port = _serve(server)
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/encode",
+            data=b"\x1f\x8b\x01\x02",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                PASS_HEADER: "1",
+            },
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as info:
+            OPENER.open(request, timeout=5)
+        assert info.value.code == 400
+        body = json.loads(info.value.read().decode("utf-8"))
+        assert body["code"] == "bad_request"
+        assert server.passthrough_requests == 0
+    finally:
+        _stop(server)
+
+
+def test_truncated_gzip_body_is_400_bad_request():
+    """Обрезанный gzip — деловой 400, а не 500 gateway_error.
+
+    gzip.decompress отвергает обрезанный поток EOFError'ом, а он не OSError:
+    раньше такой запрос доезжал до общего перехвата и давал 500 с репром.
+    """
+    provider = NoCallProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    port = _serve(server)
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/encode",
+            data=b"\x1f\x8b\x01\x02",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+            },
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as info:
+            OPENER.open(request, timeout=5)
+        assert info.value.code == 400
+        body = json.loads(info.value.read().decode("utf-8"))
+        assert body["code"] == "bad_request"
+    finally:
+        _stop(server)
 
 
 def test_passthrough_without_listener_reports_502(monkeypatch):
