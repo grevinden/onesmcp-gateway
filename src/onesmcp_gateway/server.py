@@ -19,8 +19,9 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,30 @@ INSTRUCTIONS = (
 )
 
 
+def _git_executable(candidates: Iterable[Path] | None = None) -> str | None:
+    """Путь к git: у Windows-службы собственный PATH, поэтому ищем и вне его."""
+    found = shutil.which("git")
+    if found:
+        return found
+    if candidates is None:
+        candidates = (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "Git"
+            / "cmd"
+            / "git.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+            / "Git"
+            / "cmd"
+            / "git.exe",
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "Programs"
+            / "Git"
+            / "cmd"
+            / "git.exe",
+        )
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
 def build_info() -> dict[str, object]:
     """Что именно сейчас запущено: версия пакета и состояние git-дерева.
 
@@ -79,9 +104,13 @@ def build_info() -> dict[str, object]:
         "git_sha": None,
         "dirty": None,
     }
+    git = _git_executable()
+    if git is None:
+        # git не установлен — SHA честно нет; версия всё равно видна.
+        return info
     try:
         sha = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            [git, "rev-parse", "--short", "HEAD"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -91,7 +120,7 @@ def build_info() -> dict[str, object]:
         if sha.returncode == 0:
             info["git_sha"] = sha.stdout.strip() or None
         status = subprocess.run(
-            ["git", "status", "--porcelain"],
+            [git, "status", "--porcelain"],
             cwd=root,
             capture_output=True,
             text=True,
