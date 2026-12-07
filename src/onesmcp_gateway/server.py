@@ -19,6 +19,7 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -64,6 +65,44 @@ INSTRUCTIONS = (
     "Инструменты routerai__* дают только каталог моделей, баланс и историю: "
     "вызовы платных моделей через гейтвей запрещены."
 )
+
+
+def build_info() -> dict[str, object]:
+    """Что именно сейчас запущено: версия пакета и состояние git-дерева.
+
+    Служба работает из рабочего дерева (editable-установка): «выпущено» и
+    «работает» — разные состояния, поэтому расходятся они явно, а не молча.
+    """
+    root = Path(__file__).resolve().parents[2]
+    info: dict[str, object] = {
+        "version": __version__,
+        "git_sha": None,
+        "dirty": None,
+    }
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if sha.returncode == 0:
+            info["git_sha"] = sha.stdout.strip() or None
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(status.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
 
 
 def _error(message: str) -> CallToolResult:
@@ -378,11 +417,25 @@ def main(argv: list[str] | None = None) -> None:
     gateway = GatewayServer(args.state_db, routerai_mcp=routerai_mcp)
     gateway.embeddings_redirect = redirect
 
+    build = build_info()
+    logger.info(
+        "запущено: версия %s, git %s, дерево %s",
+        build["version"],
+        build["git_sha"] or "нет",
+        "с незакоммиченными правками" if build["dirty"] else "чистое",
+    )
+    if build["dirty"]:
+        logger.warning(
+            "рабочее дерево отличается от последнего коммита: запущенный код "
+            "не равен тегу — выпущенный wheel может отличаться от службы"
+        )
+
     @gateway.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "status": "ok",
+                "build": build,
                 "bases": len(gateway.bases),
                 "services": {
                     name: {"online": svc.online, "bases": len(svc.bases)}

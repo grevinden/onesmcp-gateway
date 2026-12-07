@@ -234,6 +234,16 @@ Invoke-RestMethod http://127.0.0.1:60180/health
 #   status=ok, embeddings_redirect.active=true,
 #   provider.order=["tower","routerai","local"], routerai_mcp.configured=<bool>
 
+# Происхождение постройки: что именно запущено
+(Invoke-RestMethod http://127.0.0.1:60180/health).build
+#   version=0.6.0, git_sha=<sha>, dirty=false; dirty=true — запущен код,
+#   отличающийся от последнего коммита, и wheel с тега не равен службе
+
+# Сторож родной службы: жива ли локальная нога (sparse bge-m3, локальный rerank)
+(Invoke-RestMethod http://127.0.0.1:60180/health).embeddings_redirect.native
+#   online=true, checked_at=<время>; online=false — гибридный поиск вернёт
+#   503 sparse_unavailable, а в журнале будет WARNING с последствиями
+
 # Сквозная проверка MCP + список баз + запрет платных инструментов
 python verify.py 127.0.0.1 60180 <slug-базы>
 
@@ -311,14 +321,35 @@ curl -s http://127.0.0.1:60174/v1/models
 
 ## 8. Версии, обновление, откат
 
-Версия фиксируется тегом и релизом; исходники и готовые пакеты (wheel/sdist)
-прикладываются к релизу. При доработке: поднять версию в `__init__.py` и
-(для gateway) в `pyproject.toml`, коммит в `main`, аннотированный тег, `gh release
-create`, загрузка артефактов `uv build`. Откат — установка предыдущего тега той
-же командой `uv tool install --force --from ...@<тег>`, затем перезапуск службы.
+Служба работает из рабочего дерева (editable-установка): перезапуск
+`Restart-Service onesmcp-gateway` подхватывает `src` сразу. Это удобно для
+доработки и опасно для эксплуатации — «выпущено» и «работает» могут разойтись
+молча. Поэтому источник правды о запущенном коде — `/health.build`: версия,
+короткий SHA последнего коммита и признак грязного дерева. При старте служба
+пишет «запущено: версия …, git …, дерево …», а на грязном дереве добавляет
+WARNING. Если `dirty=true` или `git_sha` не совпадает с тегом — работающий код
+не равен выпущенному пакету, и это надо чинить, а не объяснять.
 
-Текущие релизы:
-`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.9` и
+Выпуск: версия в `pyproject.toml` и `__init__.py` (согласованность с `uv.lock`
+проверяет `tests/test_release.py`), `uv lock`, запись в CHANGELOG, коммит в
+`main`, аннотированный тег, `uv build`, `gh release create` с wheel/sdist.
+
+Откат из рабочего дерева (текущая схема службы):
+
+```powershell
+git -C C:\Users\user\Documents\one-s-mcp-gateway checkout v0.5.14
+uv sync --directory C:\Users\user\Documents\one-s-mcp-gateway
+Restart-Service onesmcp-gateway
+(Invoke-RestMethod http://127.0.0.1:60180/health).build
+#   version=0.5.14, git_sha тега, dirty=false
+```
+
+Откат пакетной установки — тем же способом, которым ставили:
+`uv tool install --force --from ...@<тег>`, затем перезапуск службы.
+
+Текущие релизы: gateway
+`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.6.0`,
+служба эмбеддингов
 `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.10`.
 
 CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на

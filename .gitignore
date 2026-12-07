@@ -8,6 +8,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.idea/
+.opencode/
 *.log
 .env
 .DS_Store

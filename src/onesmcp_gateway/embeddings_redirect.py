@@ -84,6 +84,28 @@ def read_embeddings_port(state_db: Path) -> int | None:
     return None
 
 
+# Сторож родной службы: перехват отвечает на порту всегда, поэтому без пробы
+# смерть локальной ноги (sparse-веса bge-m3) видна только по упавшему запросу.
+NATIVE_PROBE_INTERVAL = 60.0
+NATIVE_PROBE_TIMEOUT = 2.0
+
+
+def probe_native(port: int, timeout: float = NATIVE_PROBE_TIMEOUT) -> bool:
+    """Ответить, слушает ли сейчас родная служба эмбеддингов (GET /stats).
+
+    Собственные пакеты гейтвея проходят фильтр перехвата без подмены, поэтому
+    проба честно доходит до службы; недоступная служба даёт OSError.
+    """
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/stats", timeout=timeout) as response:
+            return 200 <= response.status < 500
+    except HTTPError:
+        # Маршрута нет или он ответил ошибкой — служба всё равно жива.
+        return True
+    except OSError:
+        return False
+
+
 def parse_target(url: str) -> tuple[str, int]:
     """Преобразовать http://host:port в (host, port)."""
     parts = urlsplit(url if "://" in url else "http://" + url)
@@ -535,6 +557,12 @@ class EmbeddingsRedirect:
         self._thread = threading.Thread(
             target=self._watch, name="embeddings-redirect-watch", daemon=True
         )
+        self.native_probe_interval = NATIVE_PROBE_INTERVAL
+        self.native_online: bool | None = None
+        self.native_checked_at: str | None = None
+        self._probe_thread = threading.Thread(
+            target=self._probe_loop, name="embeddings-native-probe", daemon=True
+        )
         self.error: str | None = None
 
     def start(self) -> EmbeddingsRedirect:
@@ -557,6 +585,7 @@ class EmbeddingsRedirect:
             daemon=True,
         ).start()
         self._thread.start()
+        self._probe_thread.start()
         logger.info(
             "перехват эмбеддингов запущен: state.db=%s, провайдер=%s (%s), HTTP=%d",
             self.state_db,
@@ -572,6 +601,36 @@ class EmbeddingsRedirect:
             if port and port != self._port:
                 self._apply(port)
             self._stop.wait(self.poll_interval)
+
+    def _probe_loop(self) -> None:
+        """Сторож родной службы: её смерть не должна остаться незамеченной.
+
+        Перехват отвечает на порту всегда, и по трафику не видно, что локальная
+        нога (sparse-веса bge-m3 и локальный rerank) мертва. Проба идёт от PID
+        гейтвея и при живом слушателе доходит до него; переходы пишутся в журнал.
+        """
+        while not self._stop.is_set():
+            port = read_embeddings_port(self.state_db)
+            if port:
+                online = probe_native(port)
+                previous = self.native_online
+                self.native_online = online
+                self.native_checked_at = datetime.now(UTC).isoformat(
+                    timespec="seconds"
+                )
+                if previous is None or previous != online:
+                    if online:
+                        logger.info(
+                            "родная служба эмбеддингов на %d доступна", port
+                        )
+                    else:
+                        logger.warning(
+                            "родная служба эмбеддингов на %d недоступна: "
+                            "sparse-веса гибридного поиска и локальный rerank "
+                            "не работают, цепочка обходится звеньями выше",
+                            port,
+                        )
+            self._stop.wait(self.native_probe_interval)
 
     def _apply(self, port: int) -> None:
         with self._lock:
@@ -603,6 +662,10 @@ class EmbeddingsRedirect:
             "port": self._port,
             "provider": self.provider.status(),
             "selection_reason": self.selection_reason,
+            "native": {
+                "online": self.native_online,
+                "checked_at": self.native_checked_at,
+            },
             "busy_with": None,
             "bulk_requests": 0,
             "search_requests": 0,

@@ -12,6 +12,7 @@ import json
 import socket
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -350,6 +351,49 @@ def test_passthrough_bad_gzip_body_is_400_not_broken_connection():
         assert server.passthrough_requests == 0
     finally:
         _stop(server)
+
+
+def test_probe_native_sees_live_stub_and_misses_closed_port():
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _NativeStubHandler)
+    stub_thread = threading.Thread(target=stub.serve_forever, daemon=True)
+    stub_thread.start()
+    try:
+        assert embeddings_redirect.probe_native(stub.server_address[1]) is True
+    finally:
+        stub.shutdown()
+        stub.server_close()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+    assert embeddings_redirect.probe_native(dead_port, timeout=0.5) is False
+
+
+def test_native_watchdog_marks_online_and_stops(tmp_path, monkeypatch, caplog):
+    """Сторож родной службы: статус в /health и запись в журнал без тишины."""
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO settings VALUES ('port_embeddings', '49508')")
+    redirect = EmbeddingsRedirect(db, provider=NoCallProvider(), poll_interval=0.01)
+    caplog.set_level("INFO")
+    monkeypatch.setattr(embeddings_redirect, "probe_native", lambda port: port == 49508)
+    redirect.native_probe_interval = 0.01
+    thread = threading.Thread(target=redirect._probe_loop, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while redirect.native_online is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    redirect._stop.set()
+    thread.join(timeout=5)
+    assert redirect.native_online is True
+    assert redirect.native_checked_at
+    assert any(
+        "родная служба эмбеддингов на 49508 доступна" in record.message
+        for record in caplog.records
+    )
+    assert redirect.status()["native"]["online"] is True
 
 
 def test_truncated_gzip_body_is_400_bad_request():
