@@ -21,6 +21,11 @@ LOOPBACK = "127.0.0.1"
 CONNECT_TIMEOUT = 15.0
 CALL_TIMEOUT = 300.0  # семантический поиск может греть индекс десятки секунд
 
+# Служба эмбеддингов — вычислительная, базы она не раздаёт. Её базовые MCP-входы
+# loopback_guard закрывает служебным пропуском x-onesmcp-service-pass, которого у
+# гейтвея нет: опрос таких путей лишь рисует 403 в журнале десктопа.
+BASELESS_SERVICES = frozenset({"embeddings"})
+
 
 @dataclass
 class ServiceState:
@@ -40,6 +45,8 @@ class ServiceState:
 
 async def check_base(service: ServiceState, slug: str | None) -> bool:
     """Ответить, жив ли MCP-вход службы для этой базы."""
+    if slug and service.name in BASELESS_SERVICES:
+        return False
     url = service.url(slug)
     try:
         async with (

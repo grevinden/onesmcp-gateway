@@ -9,6 +9,7 @@ from typing import ClassVar
 
 from mcp.types import CallToolResult, TextContent, Tool
 
+from onesmcp_gateway import backends
 from onesmcp_gateway import server as server_module
 from onesmcp_gateway.server import BASE_DESCRIPTION, GatewayServer
 
@@ -156,3 +157,33 @@ def test_base_added_to_desktop_after_start_works_without_restart(
     assert not result.is_error
     assert "fresh-base" in result.content[0].text
     assert "fresh-base" in server.services["codemetadata"].bases
+
+
+def test_embeddings_bases_are_never_probed(monkeypatch):
+    """Базовые MCP-входы службы эмбеддингов закрыты служебным пропуском:
+    опросывать их — только рисовать 403 в журнале десктопа."""
+    opened: list[str] = []
+
+    class FakeClient:
+        def __init__(self, url: str) -> None:
+            opened.append(url)
+
+        async def __aenter__(self):
+            raise RuntimeError("транспорт не должен открываться вовсе")
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+    monkeypatch.setattr(backends, "streamable_http_client", FakeClient)
+    embeddings = backends.ServiceState(name="embeddings", port=1)
+    analyst = backends.ServiceState(name="helpsearch", port=1)
+
+    assert asyncio.run(backends.check_base(embeddings, "база")) is False
+    assert asyncio.run(backends.check_base(embeddings, None)) is False
+    assert asyncio.run(backends.check_base(analyst, "база")) is False
+
+    # эмбеддинги проверены только без базы, аналитическая служба — как раньше
+    assert opened == [
+        "http://127.0.0.1:1/mcp",
+        "http://127.0.0.1:1/база/helpsearch/mcp",
+    ]
