@@ -222,19 +222,27 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
             self._send({"error": "не найдено"}, 404)
 
     @staticmethod
-    def _rerank_group(obj: dict[str, Any]) -> tuple[str, list[tuple[Any, str]]]:
+    def _rerank_group(obj: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
         query = obj.get("query")
         candidates = obj.get("candidates")
         if not isinstance(query, str) or not isinstance(candidates, list):
             raise ProviderError("плохой JSON-запрос: rerank", code="bad_request")
-        pairs: list[tuple[Any, str]] = []
+        pairs: list[tuple[str, str]] = []
         for item in candidates:
             if (
                 not isinstance(item, (list, tuple))
                 or len(item) != 2
+                or not isinstance(item[0], str)
                 or not isinstance(item[1], str)
             ):
-                raise ProviderError("плохой JSON-запрос: rerank", code="bad_request")
+                # Ключ кандидата — строка во всех звеньях цепочки: служба требует
+                # tuple[str, str] (pydantic число не приводит), RouterAI и локальная
+                # служба возвращают оценки, keyed строкой. Числовой ключ здесь молча
+                # ломал только башню (400), и цепочка уходила за платный RouterAI.
+                raise ProviderError(
+                    "плохой JSON-запрос: rerank, ключ кандидата должен быть строкой",
+                    code="bad_request",
+                )
             pairs.append((item[0], item[1]))
         return query, pairs
 

@@ -177,7 +177,7 @@ URL. Путь в конце адреса (`/embeddings`) — префикс, п�
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.8 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.9 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 

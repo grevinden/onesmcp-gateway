@@ -411,7 +411,7 @@ class LocalEmbeddingsProvider:
         return sparse
 
     def rerank(
-        self, groups: list[tuple[str, list[tuple[Any, str]]]]
+        self, groups: list[tuple[str, list[tuple[str, str]]]]
     ) -> list[dict[str, float]]:
         if not groups:
             return []
@@ -639,7 +639,7 @@ class ChainProvider:
             ) from None
 
     def rerank(
-        self, groups: list[tuple[str, list[tuple[Any, str]]]]
+        self, groups: list[tuple[str, list[tuple[str, str]]]]
     ) -> list[dict[str, float]]:
         if not groups:
             return []

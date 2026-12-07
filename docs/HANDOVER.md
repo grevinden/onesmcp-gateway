@@ -13,7 +13,7 @@
 
 | Что | Где | Версия | Релиз |
 |---|---|---|---|
-| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.8` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.8` |
+| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.9` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.9` |
 | GPU-служба эмбеддингов (контейнер на `192.168.1.99`, локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.10` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.10` |
 | История и полный разбор задачи | [EMBEDDINGS_REPORT.md](EMBEDDINGS_REPORT.md) (копия отчёта из рабочей папки, обновлена) | — | лежит в репозитории gateway |
 | Настоящая справка по настройкам | [reference.md](reference.md), `README.md` обоих репозиториев | — | — |
@@ -318,7 +318,7 @@ create`, загрузка артефактов `uv build`. Откат — уст
 же командой `uv tool install --force --from ...@<тег>`, затем перезапуск службы.
 
 Текущие релизы:
-`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.8` и
+`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.9` и
 `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.10`.
 
 CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на

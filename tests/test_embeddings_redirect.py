@@ -136,6 +136,35 @@ def test_bad_request_is_reported():
         thread.join(timeout=5)
 
 
+def test_rerank_candidate_key_must_be_string():
+    """Числовой ключ кандидата — отказ на приёме, провайдер не вызывается.
+
+    Служба требует tuple[str, str] и на числовом ключе отвечает 400, из-за чего
+    цепочка молча уходила за платный RouterAI. Дырка закрыта на приёме роутера.
+    """
+    provider = NoCallProvider()
+    server = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        for payload in (
+            {"query": "проверка", "candidates": [[0, "текст"], ["b", "другое"]]},
+            {"groups": [{"query": "проверка", "candidates": [["a", "текст"], [1, 2]]}]},
+        ):
+            with pytest.raises(urllib.error.HTTPError) as info:
+                _post(port, "/rerank", payload)
+            assert info.value.code == 400
+            body = json.loads(info.value.read().decode("utf-8"))
+            assert body["code"] == "bad_request"
+        assert server.provider_calls == 0
+        assert server.errors == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_redirect_status_reads_counters_from_router(tmp_path):
     provider = NoCallProvider()
     router = _EmbeddingHTTPServer(("127.0.0.1", 0), provider, lambda: None)  # type: ignore[arg-type]

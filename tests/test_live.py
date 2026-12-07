@@ -350,6 +350,48 @@ def test_live_gateway_intercepts_hybrid_and_rerank():
     assert 2 <= sum(after.values()) - sum(before.values()) <= 4
 
 
+def test_live_gateway_rerank_stays_on_tower():
+    """Rerank через перехват считает башня — без молчаливого захода на RouterAI.
+
+    Регрессия на числовые ключи кандидатов: башня отвечала 400, цепочка уходила
+    на RouterAI и списывала ключ. На приёме такой запрос теперь 400, а корректный
+    не должен давать ни одного отказа и ни одного фолбэка.
+    """
+    redirect = _redirect_or_skip()
+    before = dict(redirect["provider"]["by_tier"])
+    before_fallbacks = redirect["provider"]["fallbacks"]
+    before_errors = redirect["errors"]
+
+    body = _post(
+        redirect["port"],
+        "/rerank",
+        {
+            "query": "проверка звена",
+            "candidates": [["a", "проверка звена"], ["b", "другое"]],
+        },
+    )
+    assert body["available"] is True
+    assert set(body["scores"]) == {"a", "b"}
+
+    health = _health()["embeddings_redirect"]
+    after = dict(health["provider"]["by_tier"])
+    assert after["tower"] - before["tower"] >= 1
+    assert after["routerai"] == before["routerai"]
+    assert health["provider"]["fallbacks"] == before_fallbacks
+    assert health["errors"] == before_errors
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        _post(
+            redirect["port"],
+            "/rerank",
+            {"query": "проверка звена", "candidates": [[0, "текст"]]},
+        )
+    assert info.value.code == 400
+    assert json.loads(info.value.read().decode("utf-8"))["code"] == "bad_request"
+    after = _health()["embeddings_redirect"]["provider"]["by_tier"]
+    assert after["routerai"] == before["routerai"]
+
+
 def test_live_gateway_rejects_non_bool_bulk():
     redirect = _redirect_or_skip()
 
