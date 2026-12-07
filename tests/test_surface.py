@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from typing import ClassVar
 
@@ -77,6 +78,31 @@ def test_catalog_compact_and_base_free_of_enum(tmp_path):
     assert "enum" not in prop
     # исходные параметры службы сохраняются
     assert "pattern" in tool.input_schema["properties"]
+
+
+def test_bases_report_is_compact_for_agent(tmp_path, monkeypatch):
+    db = tmp_path / "state.db"
+    make_db(db)
+    server = make_server(db)
+    monkeypatch.setattr(server, "refresh_state", lambda: asyncio.sleep(0))
+
+    async def scenario() -> dict:
+        result = await server.call_tool("list_bases", {})
+        return json.loads(result.content[0].text)
+
+    report = asyncio.run(scenario())
+
+    text = json.dumps(report, ensure_ascii=False)
+    assert "port" not in text and "state_db" not in text
+    assert report["active_base"] == "ssl-3-2-1-412"
+    base = next(b for b in report["bases"] if b["slug"] == "ssl-3-2-1-412")
+    assert base["name"] == "БСП 3.2.1.412" and base["active"] is True
+    assert base["services"] == ["codemetadata"]
+    assert report["services"]["codemetadata"] == {
+        "online": True,
+        "tools": 1,
+        "bases": 1,
+    }
 
 
 def test_unknown_base_message_lists_known_slugs(tmp_path):

@@ -134,22 +134,18 @@ class GatewayServer(MCPServer):
         )
 
     def _bases_report(self) -> str:
+        # компактный отчёт для агента: какие базы и кто их отдаёт; порты и
+        # детали транспорта — в /health для оператора, не в контексте модели
         report: dict[str, Any] = {
             "active_base": self.active_slug,
-            "state_db": str(self.state_db),
             "bases": [],
             "services": {},
         }
         for base in self.bases:
             providers = [
-                {
-                    "service": name,
-                    "port": svc.port,
-                    "available": base.slug in svc.bases,
-                    "tools": len(svc.tools),
-                }
+                name
                 for name, svc in self.services.items()
-                if svc.online
+                if base.slug in svc.bases
             ]
             report["bases"].append(
                 {
@@ -161,10 +157,9 @@ class GatewayServer(MCPServer):
             )
         for name, svc in self.services.items():
             report["services"][name] = {
-                "port": svc.port,
                 "online": svc.online,
-                "bases": svc.bases,
                 "tools": len(svc.tools),
+                "bases": len(svc.bases),
             }
         return json.dumps(report, ensure_ascii=False, indent=2)
 
@@ -176,9 +171,10 @@ class GatewayServer(MCPServer):
                 title="Все базы всех MCP-служб",
                 description=(
                     "Вернуть все базы, которые предоставляет каждая локальная "
-                    "MCP-служба one-s-mcp: slug, имя, признак активной, доступность "
-                    "и количество инструментов. Порты и базы читаются из state.db "
-                    "десктопа; перед ответом доступность служб проверяется заново."
+                    "MCP-служба one-s-mcp: slug, имя, признак активной и службы, "
+                    "отдающие базу; для служб — доступность и число инструментов "
+                    "и баз. Всегда перечитывает настройки десктопа: свежие "
+                    "конфигурации видны без перезапуска гейтвея."
                 ),
                 input_schema={"type": "object", "properties": {}},
             )

@@ -450,6 +450,33 @@ def test_live_gateway_surface_readable_for_agent():
         assert "enum" not in prop, tool.name
 
 
+def test_live_list_bases_compact():
+    """Ответ list_bases живого гейтвея: без портов и путей, единицы КБ."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async def scenario():
+        async with (
+            streamable_http_client(f"{GATEWAY}/mcp") as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            return await session.call_tool("list_bases", {})
+
+    try:
+        result = asyncio.run(scenario())
+    except (ConnectionError, OSError) as exc:
+        pytest.skip(f"гейтвей не отвечает: {exc}")
+
+    assert not result.is_error
+    text = result.content[0].text
+    report = json.loads(text)
+    assert report["active_base"]
+    assert "port" not in text and "state_db" not in text
+    assert len(text) < 4000, f"отчёт разросся: {len(text)} символов"
+    assert any(b["services"] for b in report["bases"])
+
+
 class _TowerWarmingHandler(BaseHTTPRequestHandler):
     """Настоящий HTTP-сервер: порт жив, но модель ещё поднимается."""
 
