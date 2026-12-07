@@ -7,6 +7,9 @@ MCP-входы /<slug>/<служба>/mcp и публикует:
   * <служба>__<инструмент> — прокси вызова с необязательным параметром base
     (slug базы; без него используется активная база десктопа).
 
+Перечень баз не «запекается»: list_bases и неизвестный base в вызове перечитывают
+state.db, поэтому добавленная в десктопе конфигурация работает без перезапуска.
+
 Разделение `__` выбрано, чтобы имена инструментов разных служб не пересекались.
 """
 
@@ -53,12 +56,13 @@ BASE_DESCRIPTION = (
 
 INSTRUCTIONS = (
     "Это шлюз к службам one-s-mcp. Инструмент list_bases показывает ВСЕ базы, "
-    "которые отдаёт каждая служба. Остальные инструменты названы "
-    "<служба>__<инструмент> и принимают параметр base — slug базы из list_bases; "
-    "без него используется активная база. Порты служб и перечень баз читаются "
-    "из настроек десктопа при запуске гейтвея. Инструменты routerai__* дают "
-    "только каталог моделей, баланс и историю: вызовы платных моделей через "
-    "гейтвей запрещены."
+    "которые отдаёт каждая служба, и всегда перечитывает настройки десктопа, "
+    "поэтому свежие конфигурации появляются без перезапуска. Остальные "
+    "инструменты названы <служба>__<инструмент> и принимают необязательный "
+    "параметр base — slug базы из list_bases; без него используется активная "
+    "база. Ошибки про неизвестную базу содержат перечень допустимых slug. "
+    "Инструменты routerai__* дают только каталог моделей, баланс и историю: "
+    "вызовы платных моделей через гейтвей запрещены."
 )
 
 
@@ -182,24 +186,25 @@ class GatewayServer(MCPServer):
         for name, service in self.services.items():
             if not service.online:
                 continue
-            slugs = service.bases or [base.slug for base in self.bases]
             for source in service.tools:
                 schema = dict(source.input_schema or {"type": "object"})
                 properties = dict(schema.get("properties") or {})
+                # enum со slugs намеренно не публикуем: он «запекается» на момент
+                # list_tools, отвергает свежие базы строгой валидацией клиента и
+                # раздувает схему; неизвестную базу разбирает call_tool.
                 properties[BASE_PARAM] = {
                     "type": "string",
-                    "enum": slugs,
                     "description": BASE_DESCRIPTION,
                 }
                 schema["properties"] = properties
-                description = source.description or ""
                 tools.append(
                     Tool(
                         name=f"{name}{SEPARATOR}{source.name}",
                         title=source.title,
+                        # служба уже в префиксе имени, порт — в list_bases:
+                        # не дублируем их в описании каждого инструмента
                         description=(
-                            f"{description}\n\nСлужба: {name} (порт {service.port}). "
-                            f"{BASE_DESCRIPTION}"
+                            source.description or source.title or source.name
                         ),
                         input_schema=schema,
                         output_schema=source.output_schema,
@@ -260,6 +265,11 @@ class GatewayServer(MCPServer):
         slug = arguments.pop(BASE_PARAM, None) or self.active_slug
         if slug:
             known = {base.slug for base in self.bases}
+            if slug not in known:
+                # конфигурацию могли добавить в десктопе после запуска гейтвея —
+                # перечитываем state.db (дёшево) и проверяем ещё раз
+                self._reload_state()
+                known = {base.slug for base in self.bases}
             if slug not in known:
                 return _error(
                     f"Базы {slug} нет в настройках десктопа. "

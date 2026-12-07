@@ -421,6 +421,35 @@ def test_live_routerai_mcp_readonly_call():
     assert result is not None
 
 
+def test_live_gateway_surface_readable_for_agent():
+    """Живая MCP-поверхность гейтвея: инструкции есть, каталог без шума."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async def scenario():
+        async with (
+            streamable_http_client(f"{GATEWAY}/mcp") as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            init = await session.initialize()
+            return init.instructions or "", (await session.list_tools()).tools
+
+    try:
+        instructions, tools = asyncio.run(scenario())
+    except (ConnectionError, OSError) as exc:
+        pytest.skip(f"гейтвей не отвечает: {exc}")
+
+    assert len(instructions) > 100
+    assert "list_bases" in instructions
+    proxies = [t for t in tools if "__" in t.name and not t.name.startswith("routerai__")]
+    assert len(proxies) >= 50, f"каталог служб пуст: {len(tools)}"
+    for tool in proxies:
+        assert "(порт" not in (tool.description or ""), tool.name
+        prop = (tool.input_schema or {}).get("properties", {}).get("base")
+        assert prop is not None, tool.name
+        assert "enum" not in prop, tool.name
+
+
 class _TowerWarmingHandler(BaseHTTPRequestHandler):
     """Настоящий HTTP-сервер: порт жив, но модель ещё поднимается."""
 
