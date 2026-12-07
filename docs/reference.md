@@ -50,7 +50,7 @@ tower — логическое имя первого звена. Сейчас э
 (алиасы в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`), где служба
 `onesmcp-embeddings` работает контейнером; пользователь обновляет его вручную
 из собранного образа последней версии. Репозиторий —
-`grevinden/onesmcp-embeddings`, актуальная версия 0.1.9. Это клон расчётной
+`grevinden/onesmcp-embeddings`, актуальная версия 0.1.10. Это клон расчётной
 части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
 `/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
 моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
@@ -60,11 +60,13 @@ Docker-образ (CUDA 13, GHCR), дашборд с `/metrics`, автозаг�
 добавлены коды отказов, повтор прогрева и текущие параметры модели: `/stats` и
 `/metrics` отдают `model_parameters`, `/v1/models` — `context_length` (8192),
 `dimensions` (1024), `device`, `fp16`, `role` и `parameters`, дашборд показывает
-панель «Параметры модели». В 0.1.9 пустой список текстов возвращает пустой
+их карточками. В 0.1.9 пустой список текстов возвращает пустой
 результат, а не `500`; границы протокола проверены живой нагрузкой через
-внешний HTTPS-прокси.
+внешний HTTPS-прокси. В 0.1.10 транспорт переписан на FastAPI + uvicorn,
+дашборд стал страницей NiceGUI `/dashboard`, а занятость GPU ждёт в очереди:
+`503` остался только для `warming_up` с `Retry-After: 15`.
 
-Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 onesmcp-embeddings-linux`,
+Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 onesmcp-embeddings-linux`,
 systemd-юнит `onesmcp-embeddings.service` из того же репозитория. Слушает
 `127.0.0.1:60174`; для доступа по сети — `ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и
 ограничение порта фаерволом (авторизации нет). Проверка — `GET /stats`:

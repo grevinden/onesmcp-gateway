@@ -13,8 +13,8 @@
 
 | Что | Где | Версия | Релиз |
 |---|---|---|---|
-| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.7` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.7` |
-| GPU-служба эмбеддингов (контейнер на `192.168.1.99`, локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.9` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.9` |
+| Gateway: MCP-прокси, цепочка tower → RouterAI → локальная служба, перехват порта, Windows-служба | `https://github.com/grevinden/onesmcp-gateway` | `0.5.8` | `https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.8` |
+| GPU-служба эмбеддингов (контейнер на `192.168.1.99`, локальный запасной путь) | `https://github.com/grevinden/onesmcp-embeddings` | `0.1.10` | `https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.10` |
 | История и полный разбор задачи | [EMBEDDINGS_REPORT.md](EMBEDDINGS_REPORT.md) (копия отчёта из рабочей папки, обновлена) | — | лежит в репозитории gateway |
 | Настоящая справка по настройкам | [reference.md](reference.md), `README.md` обоих репозиториев | — | — |
 
@@ -106,13 +106,13 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
 Первое звено цепочки — не башня со старым адресом `192.168.1.90`, а сервер
 `192.168.1.99` (в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`). Служба
 `onesmcp-embeddings` работает там **контейнером**; пользователь обновляет его
-вручную из собранного образа последней версии (`v0.1.9`), доступа по SSH с
+вручную из собранного образа последней версии (`v0.1.10`), доступа по SSH с
 рабочей Windows-машины нет. Gateway не участвует в обновлении: он каждый запрос
 проверяет адрес из `ONESMCP_EMBEDDINGS_TARGET` и видит новую версию без
 перезапуска.
 
-Образ публикуется в GHCR как `ghcr.io/grevinden/onesmcp-embeddings:0.1.9`
-(исходник — `https://github.com/grevinden/onesmcp-embeddings@v0.1.9`). После
+Образ публикуется в GHCR как `ghcr.io/grevinden/onesmcp-embeddings:0.1.10`
+(исходник — `https://github.com/grevinden/onesmcp-embeddings@v0.1.10`). После
 ручной замены образа проверьте, что контейнер слушает `0.0.0.0:60174` и что
 порт открыт только для доверенных адресов: у службы нет авторизации. Веса
 `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3` скачиваются при первом старте в
@@ -124,7 +124,7 @@ HTTP-роутер, который понимает `/encode`, `/encode_hybrid`, 
 ```bash
 export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
 uv tool install --force --from \
-  git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
+  git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
   onesmcp-embeddings-linux
 ```
 
@@ -248,17 +248,17 @@ uv run --extra dev pytest
 
 ```bash
 curl -s http://127.0.0.1:60174/stats
-#   version=0.1.9, model_loaded=true, device=cuda,
+#   version=0.1.10, model_loaded=true, device=cuda,
 #   model_parameters.context_length=8192, embedding_dimensions=1024
 curl -s http://127.0.0.1:60174/v1/models
 #   role=embedding/reranker, context_length=8192/1024, dimensions=1024, parameters={...}
 ```
 
-Живая проверка на `192.168.1.99` после обновления образа: `/stats` вернул
+Живая проверка на `192.168.1.99` (выполнена на `0.1.9`): `/stats` вернул
 `version=0.1.9`, `device=cuda`, `model_loaded=true`, `context_length=8192`;
 `/v1/models` — `context_length=8192`, `dimensions=1024`, `device=cuda`,
 `fp16=true`, `role=embedding` у эмбеддера и `role=reranker` у переоценщика.
-Это и есть признак того, что контейнер обновлён с последней версии.
+После обновления до `0.1.10` форма ответа та же — меняется только `version`.
 
 Открыть дашборд `http://<tower>:60174/` — панель «Параметры модели» показывает
 те же значения, что `/stats`. Тесты службы:
@@ -292,7 +292,7 @@ curl -s http://127.0.0.1:60174/v1/models
   и «башня» как место установки больше не актуальны; gateway обращается по
   алиасу `onesmcp-embeddings` из `hosts`. Обновление контейнера выполняет
   пользователь вручную из собранного образа последней версии, SSH с рабочей
-  машины отсутствует. Проверено вживую: `/stats` — `version=0.1.9`,
+  машины отсутствует. Проверено вживую (на 0.1.9): `/stats` — `version=0.1.9`,
   `device=cuda`, `model_loaded=true`, `model_parameters.context_length=8192`;
   `/v1/models` отдаёт параметры в карточках.
 - **Desktop не запущен.** Все службы в `/health` могут быть `online:false`,
@@ -318,8 +318,8 @@ create`, загрузка артефактов `uv build`. Откат — уст
 же командой `uv tool install --force --from ...@<тег>`, затем перезапуск службы.
 
 Текущие релизы:
-`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.7` и
-`https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.9`.
+`https://github.com/grevinden/onesmcp-gateway/releases/tag/v0.5.8` и
+`https://github.com/grevinden/onesmcp-embeddings/releases/tag/v0.1.10`.
 
 CI есть только в репозитории эмбеддингов: workflow `Tests` гоняет pytest на
 `main` и тегах, `Build and publish Docker image` публикует образ в GHCR;
