@@ -218,12 +218,14 @@ def test_live_chain_uses_real_tiers():
 
 
 def test_live_chain_falls_back_when_tower_is_down():
-    chain, _ = build_provider(target="http://127.0.0.1:1", state_db=STATE_DB)
-    if (
-        not chain.router.config.configured
-        and read_embeddings_port(STATE_DB) is None
-    ):
-        pytest.skip("нет ни RouterAI, ни локальной службы")
+    if _fallback_local_or_none() is None:
+        pytest.skip("локальная служба не готова")
+    # RouterAI намеренно выключен: тест про переход tower → local, а не про
+    # состояние чужого баланса. Иначе отказ RouterAI перезаписывает
+    # last_fallback и проверка причины «tower:» перестаёт быть честной.
+    chain, _ = build_provider(
+        target="http://127.0.0.1:1", api_key="", state_db=STATE_DB
+    )
 
     dense = chain.embeddings(["проверка фолбэка tower"])
     assert len(dense[0]) == 1024
@@ -559,9 +561,11 @@ def test_live_service_busy_error_carries_code_and_retry_after():
 def test_live_chain_skips_tower_until_model_loaded():
     """Отвечающий /stats без model_loaded — не готовое звено: tower не зовут."""
     local = _fallback_local_or_none()
-    router = RouterAIProvider(RouterAIConfig.from_env())
-    if local is None and not router.config.configured:
-        pytest.skip("нет ни готовой локальной службы, ни RouterAI")
+    if local is None:
+        pytest.skip("локальная служба не готова")
+    # Как и в тесте выше: RouterAI выключен, чтобы last_fallback описывал
+    # именно пропуск башни, а не посторонний отказ платного звена.
+    router = RouterAIProvider(RouterAIConfig(api_key=""))
     server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerWarmingHandler)
     server.posts = 0  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -596,9 +600,11 @@ def test_live_chain_skips_tower_until_model_loaded():
 def test_live_chain_waits_out_busy_tier_then_falls_through():
     """503 занятости — не отказ: цепочка ждёт и повторяет, затем идёт дальше."""
     local = _fallback_local_or_none()
-    router = RouterAIProvider(RouterAIConfig.from_env())
-    if local is None and not router.config.configured:
-        pytest.skip("нет ни готовой локальной службы, ни RouterAI")
+    if local is None:
+        pytest.skip("локальная служба не готова")
+    # RouterAI выключен: busy_retries и счётчик постов башни доказывают
+    # переждание сами по себе, без зависимости от чужого баланса.
+    router = RouterAIProvider(RouterAIConfig(api_key=""))
     server = ThreadingHTTPServer(("127.0.0.1", 0), _TowerBusyHandler)
     server.posts = 0  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
