@@ -50,7 +50,7 @@ tower — логическое имя первого звена. Сейчас э
 (алиасы в `hosts`: `onesmcp-embeddings`, `nas`, `nas.local`), где служба
 `onesmcp-embeddings` работает контейнером; пользователь обновляет его вручную
 из собранного образа последней версии. Репозиторий —
-`grevinden/onesmcp-embeddings`, актуальная версия 0.1.12. Это клон расчётной
+`grevinden/onesmcp-embeddings`, актуальная версия 0.1.13. Это клон расчётной
 части `mcp_embeddings`, а не установка one-s-mcp: она отдаёт `/stats`,
 `/encode`, `/encode_hybrid` и `/rerank`, считает dense, sparse (BM25) и rerank
 моделями `BAAI/bge-m3` и `BAAI/bge-reranker-v2-m3`; MCP, баз и поиска в ней нет.
@@ -70,7 +70,7 @@ Docker-образ (CUDA 13, GHCR), дашборд с `/metrics`, автозаг�
 в 0.1.12 строки таблиц получили уникальные ключи, а адрес из `X-Forwarded-For`
 описан как непроверяемые данные клиента.
 
-Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 onesmcp-embeddings-linux`,
+Установка — `uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 onesmcp-embeddings-linux`,
 systemd-юнит `onesmcp-embeddings.service` из того же репозитория. Слушает
 `127.0.0.1:60174`; для доступа по сети — `ONESMCP_EMBEDDINGS_HOST=0.0.0.0` и
 ограничение порта фаерволом (авторизации нет). Проверка — `GET /stats`:
