@@ -423,6 +423,7 @@ def test_live_routerai_mcp_readonly_call():
 
 def test_live_gateway_surface_readable_for_agent():
     """Живая MCP-поверхность гейтвея: инструкции есть, каталог без шума."""
+    _health()
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
@@ -452,6 +453,7 @@ def test_live_gateway_surface_readable_for_agent():
 
 def test_live_list_bases_compact():
     """Ответ list_bases живого гейтвея: без портов и путей, единицы КБ."""
+    _health()
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 

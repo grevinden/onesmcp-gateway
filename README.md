@@ -101,17 +101,19 @@ Gateway обращается по алиасу `onesmcp-embeddings` и подх�
 | `POST /encode_hybrid` | плотные и разреженные (sparse/BM25) веса `BAAI/bge-m3` |
 | `POST /rerank` | переранжирование `BAAI/bge-reranker-v2-m3` |
 
-Актуальная версия — `v0.1.10`: транспорт на FastAPI + uvicorn, страница
-дашборда `/dashboard` на NiceGUI, занятость GPU ждёт в очереди (отказ — только
-`503 warming_up` с `Retry-After: 15`); контекст 8192 токена по умолчанию,
-текущие параметры модели в `/stats`, `/v1/models` и на дашборде,
-OpenAI-совместимые `/v1/embeddings` и `/v1/models`, дашборд с `/metrics`;
-пустой список текстов возвращает пустой результат, а не `500`. Рабочий сервер
-обновляется из образа `ghcr.io/grevinden/onesmcp-embeddings:0.1.10` (CUDA 13)
-вручную. Если сервер поднимается заново из исходников, допустим запуск пакетом:
+Актуальная версия — `v0.1.11`: живая панель `/dashboard` на NiceGUI
+обновляется событиями и группирует статистику по клиентам — IP (гейтвей
+передаёт `X-Forwarded-For`), User-Agent, активные запросы, маршруты, поток и
+последние отказы. Транспорт — FastAPI + uvicorn, занятость GPU ждёт в очереди
+(отказ — только `503 warming_up` с `Retry-After: 15`); контекст 8192 токена по
+умолчанию, текущие параметры модели в `/stats`, `/v1/models` и на дашборде,
+OpenAI-совместимые `/v1/embeddings` и `/v1/models`, пустой список текстов
+возвращает пустой результат. Рабочий сервер обновляется из образа
+`ghcr.io/grevinden/onesmcp-embeddings:0.1.11` (CUDA 13) вручную. Если сервер
+поднимается заново из исходников, допустим запуск пакетом:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
     onesmcp-embeddings-linux
 ```
 
@@ -130,12 +132,12 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 curl -s http://onesmcp-embeddings:60174/stats
 ```
 
-Ожидаемо: `"version":"0.1.10"`, `"model_loaded":true`, `"reranker_loaded":true`,
+Ожидаемо: `"version":"0.1.11"`, `"model_loaded":true`, `"reranker_loaded":true`,
 `"device":"cuda"`, `"model_name":"BAAI/bge-m3"` и блок `model_parameters`
 (`context_length=8192`, `embedding_dimensions=1024`, `fp16`, реранкер). `GET
 /v1/models` отдаёт те же параметры в карточках моделей, а дашборд
-`http://tower:60174/dashboard` показывает устройство, модель и её параметры
-карточками, а также телеметрию с последними отказами. Пока tower отвечает, все три расчёта — dense,
+`http://tower:60174/dashboard` показывает клиентов и их активные запросы,
+поток, доли маршрутов и полосы «клиент × маршрут», а также последние отказы. Пока tower отвечает, все три расчёта — dense,
 sparse (BM25) и rerank — идут на него, и это бесплатно. Поиск, слияние выдачи и
 базы остаются на Windows: tower считает только векторы и оценки.
 
@@ -177,7 +179,7 @@ URL. Путь в конце адреса (`/embeddings`) — префикс, п�
 1. Запустите гейтвей — разово через `uvx`:
 
    ```powershell
-   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.5.9 `
+   uvx --from git+https://github.com/grevinden/onesmcp-gateway@v0.6.2 `
        onesmcp-gateway --host 0.0.0.0 --port 60180
    ```
 
