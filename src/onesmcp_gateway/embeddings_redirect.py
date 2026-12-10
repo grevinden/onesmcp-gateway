@@ -45,6 +45,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import __version__
+from .client_meta import ClientMeta, reset_client, set_client
 from .routerai import ProviderError, RouterAIProvider
 
 if TYPE_CHECKING:
@@ -365,6 +366,19 @@ class _EmbeddingHandler(BaseHTTPRequestHandler):
         return query, pairs
 
     def do_POST(self) -> None:
+        """Перехваченный расчёт: запомнить клиента для телеметрии звена."""
+        token = set_client(
+            ClientMeta(
+                ip=self.client_address[0],
+                user_agent=self.headers.get("User-Agent", ""),
+            )
+        )
+        try:
+            self._handle_post()
+        finally:
+            reset_client(token)
+
+    def _handle_post(self) -> None:
         if self.headers.get(PASS_HEADER):
             # тело читаем до разбора веток, поэтому отказ чтения обязан получить
             # тот же 400, что и штатный путь, а не оборвать соединение трейсбеком

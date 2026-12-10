@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from .client_meta import current_client
 from .embeddings_redirect import DEFAULT_TARGET, read_embeddings_port
 from .routerai import ProviderError, RouterAIConfig, RouterAIProvider
 
@@ -282,6 +283,14 @@ class LocalEmbeddingsProvider:
             headers["Content-Type"] = "application/json"
         if self._authorization:
             headers["Authorization"] = self._authorization
+        # Перехватчик порта видит настоящего клиента (адрес приложения и его
+        # User-Agent), а не только машину гейтвея: служба покажет их на панели.
+        client = current_client()
+        if client is not None:
+            if client.ip:
+                headers["X-Forwarded-For"] = client.ip
+            if client.user_agent:
+                headers["User-Agent"] = client.user_agent
         return headers
 
     def _url(self, path: str) -> str:
